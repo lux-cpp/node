@@ -8,6 +8,9 @@
 //            [--data DIR] [--rpc-port R] [--rpc-host H] [--mesh-host H]
 //            [--deadline-ms D] [--blocks B] [--import-chain-data PATH]
 //            [--archive-rpc URL] [--vm PATH]
+//            [--staking-kms-endpoint URL --staking-kms-secret-path PATH
+//             --staking-kms-credentials-file FILE
+//             [--staking-kms-iam-endpoint URL] [--staking-kms-env ENV]]
 //   <daemon> [--network NAME] --data DIR --publish      (also writes DIR/published)
 //
 // THE VALIDATOR SET IS READ, NOT DERIVED. A committee file names every
@@ -32,6 +35,7 @@
 #include "lux/consensus/threshold.hpp"
 #include "lux/node/committee.hpp"
 #include "lux/node/engine.hpp"
+#include "lux/node/kms.hpp"
 #include "lux/node/network.hpp"
 #include "lux/node/node_host.hpp"
 #include "lux/node/plugin.hpp"
@@ -49,6 +53,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <memory>
 #include <optional>
@@ -194,13 +199,18 @@ int run(std::span<const Spec> specs, int argc, char** argv) {
                      "usage: %s [--network NAME] --committee FILE --peers a:p,b:p,... [--data DIR]\n"
                      "             [--rpc-port R] [--rpc-host H] [--mesh-host H] [--deadline-ms D]\n"
                      "             [--blocks B] [--archive-rpc URL] [--import-chain-data PATH] [--vm PATH]\n"
+                     "             [--staking-kms-endpoint URL --staking-kms-secret-path PATH\n"
+                     "              --staking-kms-credentials-file FILE [--staking-kms-iam-endpoint URL]\n"
+                     "              [--staking-kms-env ENV]]\n"
                      "       %s [--network NAME] --data DIR --publish\n"
                      "\n"
                      "--committee names the validators of this network, one published line each;\n"
                      "--publish makes a line for it. --peers gives every validator's mesh address\n"
                      "in committee order, and the entry at this node's own seat is where it listens;\n"
                      "--mesh-host is the address it binds (127.0.0.1; 0.0.0.0 in a pod).\n"
-                     "A validator is named for a chain, so --network decides who the file names.\n",
+                     "A validator is named for a chain, so --network decides who the file names.\n"
+                     "--staking-kms-* reads the validator's keys from the key service, holds them in\n"
+                     "memory, and never writes them: any failure to get them is a refusal to start.\n",
                      prog, prog);
         return 2;
     }
@@ -218,9 +228,19 @@ int run(std::span<const Spec> specs, int argc, char** argv) {
     const std::string self = net.served.front();
 
     // The keys: everything else is named by them.
+    // With --staking-kms-endpoint the keys are the key service's, held in
+    // memory and written nowhere; there is no path from a failed read to a
+    // freshly made key.
     std::unique_ptr<Signer> mep;
     try {
-        mep = std::make_unique<Signer>(Signer::open(data));
+        if (const auto held = kms::from_args(argc, argv)) {
+            const kms::Keys keys = kms::fetch(*held);
+            mep = std::make_unique<Signer>(Signer::of(
+                pq::Identity::of(keys.mldsa_public, keys.mldsa_secret), keys.bls_secret));
+            std::filesystem::create_directories(data);
+        } else {
+            mep = std::make_unique<Signer>(Signer::open(data));
+        }
     } catch (const std::exception& e) {
         std::fprintf(stderr, "%s: %s\n", prog, e.what());
         return 2;
