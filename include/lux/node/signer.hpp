@@ -43,6 +43,10 @@ public:
     // key does not start with a fresh one silently.
     [[nodiscard]] static Signer open(const std::filesystem::path& dir);
 
+    // A validator whose keys are HELD, not read from a directory: nothing is
+    // made and nothing is written. Throws when the secret yields no public key.
+    [[nodiscard]] static Signer of(pq::Identity identity, const std::array<std::uint8_t, 32>& secret);
+
     // The name this validator is known by. There is one.
     [[nodiscard]] Node node() const { return identity_.node_id(); }
 

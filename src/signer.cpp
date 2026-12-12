@@ -100,6 +100,15 @@ Signer Signer::open(const std::filesystem::path& dir) {
     return k;
 }
 
+Signer Signer::of(pq::Identity identity, const std::array<std::uint8_t, 32>& secret) {
+    Signer k;
+    k.identity_ = std::move(identity);
+    k.secret_   = secret;
+    if (lux::consensus::bls::sk_to_pk(k.secret_.data(), k.key_.data()) != 0)
+        throw std::runtime_error("signer: the consensus key does not yield a public key");
+    return k;
+}
+
 std::string Signer::publish(const std::array<std::uint8_t, 32>& chain) const {
     // The proof binds chain ‖ node ‖ key under the proof-of-possession domain
     // — Committee::claim, which is the one statement of those bytes, so the

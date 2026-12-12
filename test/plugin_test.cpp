@@ -19,6 +19,7 @@
 
 #include "../src/rlp.hpp"  // the block's own bytes, read back
 
+#include <unistd.h>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>

@@ -201,6 +201,7 @@ add_library(node STATIC
     src/committee.cpp     # the network description all three daemons read
     src/plugin.cpp        # a chain in another process, over ZAP
     src/signer.cpp        # this validator's own name and voting key
+    src/kms.cpp           # ...or the same keys, read from the key service
     src/staking.cpp        # a luxd peer's identity: P-256 cert + NodeID + BLS + ML-DSA
     src/peer_tls.cpp       # TLS 1.3 + X25519MLKEM768, over AWS-LC
     src/keccak.cpp         # SHAKE256/cSHAKE256 and the SP 800-185 encodings under them
@@ -264,11 +265,14 @@ target_compile_options(lux-join PRIVATE -Wall -Wextra)
 #                   chain that refuses to build or parse does not stop the node
 #   run             what a node refuses before it starts: a spec whose genesis
 #                   names another chain, a network no spec has
+#   kms             a validator's keys read from the key service: the secret's
+#                   parse and its refusals, the flags, and the sign-in + read
+#                   over a real loopback server, plain and TLS
 #   plugin          cevm's EVM plugin, started the way the Go node starts one
 #                   and driven through a height over ZAP
 enable_testing()
 
-set(NODE_TESTS frame_reader wire_vector mesh_transport mesh_formation node_cluster node_liveness boot_floor hostile_decode set_root committee chain_route archive_proxy pq_handshake pq_vector run engine)
+set(NODE_TESTS frame_reader wire_vector mesh_transport mesh_formation node_cluster node_liveness boot_floor hostile_decode set_root committee chain_route archive_proxy pq_handshake pq_vector run engine kms)
 foreach(_t ${NODE_TESTS})
     add_executable(${_t}_test test/${_t}_test.cpp)
     target_link_libraries(${_t}_test PRIVATE node)

@@ -330,6 +330,43 @@ takes α). Use a worktree pinned to the commit you mean and pass
 Verified clean under ThreadSanitizer and ASan+UBSan+Leak (run TSan under
 `setarch -R`; instrumentation covers node + consensus, never blst/bls).
 
+## Keys from the key service
+
+A validator that must not hold keys at rest names a machine identity instead of a
+`--data` keystore (`include/lux/node/kms.hpp`, `src/kms.cpp`). The flags and the
+wire are luxd's `--staking-kms-*`, so one identity and one secret path serve
+either node:
+
+```
+--staking-kms-endpoint URL            key service, http(s)            (selects this mode)
+--staking-kms-secret-path /path/name  the secret                       (required)
+--staking-kms-credentials-file FILE   {"client_id","client_secret","org"}, all required; ~/ expands
+--staking-kms-iam-endpoint URL        identity service                 (default https://hanzo.id)
+--staking-kms-env SLUG                environment slug                 (default "default")
+```
+
+`POST <iam>/v1/iam/oauth/token` (form: `grant_type=client_credentials`, `client_id`,
+`client_secret`) then `GET <kms>/v1/kms/secrets/<path>/<name>?env=<env>` with the
+bearer. The org is the token's, not a path segment. The secret's value is JSON:
+
+```
+signer_key         BLS12-381 consensus secret, 32 bytes, hex   what a vote is signed with
+mldsa_public_key   ML-DSA-65 public key, 1952 bytes, hex       what a committee line names
+mldsa_secret_key   ML-DSA-65 secret key, 4032 bytes, hex
+```
+
+Hex has no `0x`. `tls_key` / `tls_cert` (luxd's value) are accepted and unread. The
+two ML-DSA halves are proved to be one pair by signing and verifying. Keys live in
+memory (`Signer::of`) and are written nowhere; `--publish` writes only the public
+line to `<data>/published`.
+
+It fails closed: any credentials, IAM, KMS, parse, or TLS error exits 2 with the
+reason, and nothing makes a key. A `--staking-kms-*` flag without an endpoint, or
+unknown, is refused too, so a typo cannot become a fresh validator. HTTPS verifies
+the certificate and the host (AWS-LC; `SSL_CERT_FILE`, else the system bundle),
+redirects are not followed, the response is capped at 1 MiB, the whole exchange at
+30 s. `kms_test` runs it against a loopback server, plain and TLS.
+
 ## Conformance to Go
 
 Go is the network; node conforms to it, and the conformance is tested, not
