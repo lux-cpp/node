@@ -751,9 +751,13 @@ Does NOT yet, in the order it matters:
   closes IS re-made: `Mesh::mend`, run on every pump, accepts a lower seat that
   greets again and re-dials a missing higher seat once a second, so a validator
   that restarts rejoins a committee that kept running.
-- **View change.** The proposer of height h is seat h mod n, and nothing moves
-  the height on without it. A seat that is down halts the chain at its next
-  height until it returns; catching up (below) is what lets it return.
+- **An unlock.** Height h is proposed by seat (h + r) mod n in round r, the
+  r-th deadline since the parent block's timestamp (`Driver`, driver.hpp), so a
+  dead proposer costs its heights one round. Votes are one-phase: two blocks
+  at one height, each held by enough seats that neither reaches four votes,
+  stay split. Only a proposer that was alive and unheard can cause that.
+  Two of five seats down stops the chain until one returns: a Quasar
+  certificate needs more than two thirds, which is four of five.
 - **Persistence.** `noded` now runs many heights (3507 observed), but the
   frontier, the state and the blocks are all in memory: a restart is a new chain.
   `Party::mark_finalized_through` is called (via `Node2Host::accept`) when a

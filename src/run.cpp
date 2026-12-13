@@ -34,6 +34,7 @@
 
 #include "lux/consensus/threshold.hpp"
 #include "lux/node/committee.hpp"
+#include "lux/node/driver.hpp"
 #include "lux/node/engine.hpp"
 #include "lux/node/kms.hpp"
 #include "lux/node/network.hpp"
@@ -56,6 +57,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -501,6 +503,7 @@ int run(std::span<const Spec> specs, int argc, char** argv) {
     // the chain is single-threaded, never on the pump.
     std::vector<std::vector<std::uint8_t>> inbox;
     std::mutex                             inbox_mu;
+    std::function<void(std::vector<std::uint8_t>)> driver_offer = [](std::vector<std::uint8_t>) {};
     host.on(kBlockMsgType, [&](const std::vector<std::uint8_t>& raw) {
         const std::lock_guard<std::mutex> lock(inbox_mu);
         inbox.push_back(raw);
@@ -639,18 +642,6 @@ int run(std::span<const Spec> specs, int argc, char** argv) {
         }
     };
 
-    // Pump the mesh for `ms`, so gossip lands and inbound blocks arrive. The one
-    // place this daemon waits.
-    auto settle = [&](int ms) {
-        const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
-        while (!g_stop.load() && std::chrono::steady_clock::now() < until) {
-            host.pump();
-            share();
-            catch_up();
-            std::this_thread::sleep_for(std::chrono::milliseconds(2));
-        }
-    };
-
     // ── a tip nobody here decided ───────────────────────────────────────────
     //
     // Reading an export moves the tip and leaves every consensus frontier below
@@ -681,70 +672,59 @@ int run(std::span<const Spec> specs, int argc, char** argv) {
     }
 
     // ── the chain, one height at a time ─────────────────────────────────────
+    //
+    // The Driver runs each height in rounds, so a proposer that is down costs its
+    // heights a round rather than halting the chain (driver.hpp).
+    Driver driver(engine, host, std::uint32_t(index), std::uint32_t(n), int(deadline_ms),
+                  Driver::Hooks{
+                      .between =
+                          [&] {
+                              host.pump();
+                              share();
+                              catch_up();
+                              std::vector<std::vector<std::uint8_t>> in;
+                              {
+                                  const std::lock_guard<std::mutex> lock(inbox_mu);
+                                  in.swap(inbox);
+                              }
+                              for (auto& b : in) driver_offer(std::move(b));
+                          },
+                      .ask  = [&] { ask(); },
+                      .stop = [&] { return g_stop.load(); },
+                      .now  = nullptr,
+                  });
+    driver_offer = [&](std::vector<std::uint8_t> b) { driver.offer(std::move(b)); };
+
     ask();  // a seat that restarted may already be behind
     int rc = 0;
-    for (long produced = 0; !g_stop.load() && (blocks == 0 || produced < blocks); ++produced) {
-        const std::uint64_t height   = engine.height() + 1;
-        const bool          proposer = (height % std::uint64_t(n)) == std::uint64_t(index);
-
-        settle(blocks == 0 ? 1000 : 60);
-        // Asked to stop while waiting: leave BEFORE proposing. Entering a height
-        // here would run its full deadline against peers that are also leaving
-        // and then report a height as uncertified because the daemon was shutting
-        // down — a shutdown that ends in a false alarm and a non-zero exit.
+    // A bounded run (--blocks) gives each height a full rotation of rounds and
+    // one more; past that the height is not going to certify.
+    const auto wait = blocks == 0
+                          ? std::chrono::milliseconds(std::chrono::hours(24))
+                          : std::chrono::milliseconds(deadline_ms * (n + 1));
+    for (long produced = 0; !g_stop.load() && (blocks == 0 || produced < blocks);) {
+        const std::uint64_t height = engine.height() + 1;
+        const auto          o      = driver.height(wait);
         if (g_stop.load()) break;
-
-        std::optional<Decided> d;
-        if (proposer) {
-            // Build (which executes), publish the bytes, then let the followers
-            // parse and submit before voting starts — a vote for a block a peer
-            // has not registered is dropped by its gate, and the proposer does
-            // not re-broadcast.
-            d = engine.propose(
-                [&](std::span<const std::uint8_t> b) {
-                    host.gossip(kBlockMsgType, std::vector<std::uint8_t>(b.begin(), b.end()));
-                },
-                int(deadline_ms));
-        } else {
-            // Wait for the leader's block, then run it. There is no fallback to
-            // building one locally: two nodes proposing at one height is exactly
-            // the sibling the equivocation rule exists to refuse.
-            std::vector<std::uint8_t> raw;
-            const auto until = std::chrono::steady_clock::now() +
-                               std::chrono::milliseconds(deadline_ms);
-            while (!g_stop.load() && std::chrono::steady_clock::now() < until) {
-                host.pump();
-                share();
-                catch_up();
-                {
-                    const std::lock_guard<std::mutex> lock(inbox_mu);
-                    if (!inbox.empty()) { raw = std::move(inbox.front()); inbox.erase(inbox.begin()); }
-                }
-                if (!raw.empty()) break;
-                std::this_thread::sleep_for(std::chrono::milliseconds(2));
-            }
-            if (!raw.empty()) d = engine.follow(raw, int(deadline_ms));
-        }
-        if (!d) {
+        if (!o.advanced) {
             if (blocks != 0) {
                 std::printf("node %ld: height %llu NOT CERTIFIED before deadline — stopping\n",
                             index, static_cast<unsigned long long>(height));
                 rc = 1;
                 break;
             }
-            std::printf("node %ld: height %llu timeout — retrying\n",
-                        index, static_cast<unsigned long long>(height));
-            ask();  // the height may have been decided without this node
-            settle(500);
             continue;
         }
-        std::printf("node %ld: block %llu %s %s  voters %zu  stake %llu\n",
+        ++produced;
+        if (!o.decided) continue;  // taken from peers; catch_up said so
+        std::printf("node %ld: block %llu %s %s  voters %zu  stake %llu  round %llu\n",
                     index,
-                    static_cast<unsigned long long>(d->block->height()),
-                    proposer ? "led " : "flwd",
-                    hex(d->block->id()).c_str(),
-                    d->cert.voters.size(),
-                    static_cast<unsigned long long>(d->cert.voted_stake));
+                    static_cast<unsigned long long>(o.decided->block->height()),
+                    o.led ? "led " : "flwd",
+                    hex(o.decided->block->id()).c_str(),
+                    o.decided->cert.voters.size(),
+                    static_cast<unsigned long long>(o.decided->cert.voted_stake),
+                    static_cast<unsigned long long>(o.round));
         std::fflush(stdout);
     }
 

@@ -57,6 +57,11 @@ struct Block {
     // it is computed by running the block, never copied from a proposer.
     virtual Id root() const = 0;                              // Go ExecutionStateRoot
 
+    // When the block says it was made, in Unix nanoseconds — Go Timestamp. The
+    // one clock every seat reads identically, which is why a round is measured
+    // from the parent's. 0 when the chain does not say.
+    virtual std::int64_t time() const { return 0; }
+
     // This node's own execution verdict. False is a refusal to vote, never an
     // error: an honest node does not vote for a block its own execution rejects.
     virtual bool verify() = 0;                                // Go Verify

@@ -191,6 +191,16 @@ bool Engine::adopt(std::span<const std::uint8_t> bytes) {
     return true;
 }
 
+std::optional<std::uint64_t> Engine::peek(std::span<const std::uint8_t> bytes) {
+    const std::lock_guard<std::mutex> lock(guard_);
+    try {
+        const auto blk = vm_->parse(bytes);
+        if (blk) return blk->height();
+    } catch (const std::exception&) {
+    }
+    return std::nullopt;
+}
+
 std::shared_ptr<Block> Engine::at(std::uint64_t height) {
     const std::lock_guard<std::mutex> lock(guard_);
     try {

@@ -126,6 +126,9 @@ public:
     // the next height and its chain verifies it.
     bool adopt(std::span<const std::uint8_t> block_bytes);
 
+    // The height a block's bytes name, if this node's chain can read them.
+    std::optional<std::uint64_t> peek(std::span<const std::uint8_t> block_bytes);
+
     // The accepted block at `height`, for a peer that is catching up.
     std::shared_ptr<Block> at(std::uint64_t height);
 

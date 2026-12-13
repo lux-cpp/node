@@ -1,0 +1,400 @@
+// Copyright (C) 2026, Lux Industries, Inc. All rights reserved.
+// SPDX-License-Identifier: BSD-3-Clause-Eco
+//
+// view_change_test.cpp — a height whose proposer is gone is decided anyway.
+//
+// Five validators over real loopback TCP, each with its own Engine and Driver
+// and its own copy of a chain that builds whenever asked. Height h is proposed
+// by seat (h + r) mod 5 in round r (driver.hpp).
+//
+//   [A] all five up: every height is decided in round 0 by its own proposer,
+//       and every seat holds the same chain.
+//   [B] seat 4 never runs: the heights that name it are decided in a later
+//       round by another seat; the other heights are not slowed; the four live
+//       seats hold the same chain.
+//   [C] seats 3 and 4 down: three of five is not more than two thirds, so no
+//       height is decided — and none is accepted anywhere. Then seat 3 starts,
+//       re-links (Mesh::mend), and the four decide again on one chain.
+
+#include "lux/node/driver.hpp"
+#include "lux/node/engine.hpp"
+#include "lux/node/node_host.hpp"
+#include "names.hpp"
+#include "bls_signature.hpp"
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+using namespace lux::node;
+using namespace lux::consensus;
+
+namespace {
+
+constexpr std::uint32_t kN        = 5;
+constexpr std::uint64_t kStake    = 20;
+constexpr int           kDeadline = 1000;  // ms: one round, well past a decision
+
+int g_fail = 0;
+void check(bool ok, const std::string& what) {
+    std::printf("  %s  %s\n", ok ? "ok  " : "FAIL", what.c_str());
+    if (!ok) ++g_fail;
+}
+
+std::int64_t now_ns() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::system_clock::now().time_since_epoch())
+        .count();
+}
+
+// ── a chain that builds whenever asked ──────────────────────────────────────
+// bytes = height (8) | parent (32) | time (8) | builder (4); id = a digest of them.
+
+Id digest(const std::vector<std::uint8_t>& b) {
+    Id id{};
+    std::uint64_t h = 1469598103934665603ull;
+    for (int lane = 0; lane < 4; ++lane) {
+        for (auto c : b) h = (h ^ c) * 1099511628211ull;
+        h ^= std::uint64_t(lane + 1) * 0x9e3779b97f4a7c15ull;
+        for (int i = 0; i < 8; ++i) id[std::size_t(lane * 8 + i)] = std::uint8_t(h >> (8 * i));
+    }
+    return id;
+}
+
+class FakeVM;
+
+class FakeBlock final : public Block {
+public:
+    FakeBlock(FakeVM& vm, std::vector<std::uint8_t> bytes) : vm_(vm), bytes_(std::move(bytes)) {
+        std::memcpy(&height_, bytes_.data(), 8);
+        std::memcpy(parent_.data(), bytes_.data() + 8, 32);
+        std::memcpy(&time_, bytes_.data() + 40, 8);
+        std::memcpy(&builder_, bytes_.data() + 48, 4);
+        id_ = digest(bytes_);
+    }
+    Id                            id() const override { return id_; }
+    Id                            parent() const override { return parent_; }
+    std::uint64_t                 height() const override { return height_; }
+    std::span<const std::uint8_t> bytes() const override { return bytes_; }
+    Id                            root() const override { return id_; }
+    std::int64_t                  time() const override { return time_; }
+    std::uint32_t                 builder() const { return builder_; }
+    bool                          verify() override;
+    void                          accept() override;
+    void                          reject() override {}
+
+private:
+    FakeVM&                   vm_;
+    std::vector<std::uint8_t> bytes_;
+    Id                        id_{}, parent_{};
+    std::uint64_t             height_  = 0;
+    std::int64_t              time_    = 0;
+    std::uint32_t             builder_ = 0;
+};
+
+class FakeVM final : public VM {
+public:
+    explicit FakeVM(std::uint32_t me) : me_(me) {
+        auto g = std::make_shared<FakeBlock>(*this, encode(0, Id{}, 0, 0xffffffffu));
+        chain_.push_back(g);
+    }
+    static std::vector<std::uint8_t> encode(std::uint64_t h, const Id& parent, std::int64_t t,
+                                            std::uint32_t who) {
+        std::vector<std::uint8_t> b(52);
+        std::memcpy(b.data(), &h, 8);
+        std::memcpy(b.data() + 8, parent.data(), 32);
+        std::memcpy(b.data() + 40, &t, 8);
+        std::memcpy(b.data() + 48, &who, 4);
+        return b;
+    }
+    Id          chain_id() const override { Id c{}; c.fill(0x2a); return c; }
+    std::string alias() const override { return "fake"; }
+    std::shared_ptr<Block> build() override {
+        auto b = std::make_shared<FakeBlock>(*this, encode(last_accepted_height() + 1,
+                                                          last_accepted(), now_ns(), me_));
+        known_[b->id()] = b;
+        return b;
+    }
+    std::shared_ptr<Block> parse(std::span<const std::uint8_t> bytes) override {
+        if (bytes.size() != 52) return nullptr;
+        auto b = std::make_shared<FakeBlock>(*this, std::vector<std::uint8_t>(bytes.begin(), bytes.end()));
+        known_[b->id()] = b;
+        return b;
+    }
+    std::shared_ptr<Block> get(const Id& id) const override {
+        for (auto& b : chain_) if (b->id() == id) return b;
+        const auto k = known_.find(id);
+        return k == known_.end() ? nullptr : k->second;
+    }
+    std::shared_ptr<Block> at(std::uint64_t h) const override {
+        return h < chain_.size() ? chain_[h] : nullptr;
+    }
+    void          prefer(const Id&) override {}
+    Id            last_accepted() const override { return chain_.back()->id(); }
+    std::uint64_t last_accepted_height() const override { return chain_.size() - 1; }
+
+    bool fits(const FakeBlock& b) const {
+        return b.height() == last_accepted_height() + 1 && b.parent() == last_accepted();
+    }
+    void take(std::shared_ptr<FakeBlock> b) { chain_.push_back(std::move(b)); }
+    const std::vector<std::shared_ptr<FakeBlock>>& chain() const { return chain_; }
+
+private:
+    std::uint32_t                                   me_;
+    std::vector<std::shared_ptr<FakeBlock>>         chain_;
+    std::map<Id, std::shared_ptr<FakeBlock>>        known_;
+};
+
+bool FakeBlock::verify() { return vm_.fits(*this); }
+void FakeBlock::accept() {
+    vm_.take(std::static_pointer_cast<FakeBlock>(vm_.get(id_)));
+}
+
+// ── seats ───────────────────────────────────────────────────────────────────
+
+struct Key { std::array<std::uint8_t, 32> sk{}; PubKey pk{}; };
+Key make_key(std::uint8_t tag) {
+    std::array<std::uint8_t, 32> seed{};
+    seed[0] = tag;
+    for (int i = 1; i < 32; ++i) seed[std::size_t(i)] = std::uint8_t(0x5A ^ (tag + i));
+    Key k;
+    if (cevm::crypto::bls::keygen(seed.data(), k.sk.data()) != 0) std::exit(2);
+    if (cevm::crypto::bls::sk_to_pk(k.sk.data(), k.pk.data()) != 0) std::exit(2);
+    return k;
+}
+
+std::vector<Key>               g_keys;
+std::vector<Validator>         g_set;
+std::unique_ptr<test::Names>   g_names;
+
+// A loopback port bound and never listening: a validator that is configured and
+// not running. Released when the validator starts, so it can take the port.
+struct DownPeer {
+    int fd = -1;
+    std::uint16_t port = 0;
+    DownPeer() {
+        fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        sockaddr_in a{};
+        a.sin_family = AF_INET;
+        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        if (::bind(fd, reinterpret_cast<sockaddr*>(&a), sizeof a) != 0) std::exit(2);
+        socklen_t len = sizeof a;
+        ::getsockname(fd, reinterpret_cast<sockaddr*>(&a), &len);
+        port = ntohs(a.sin_port);
+    }
+    void release() { if (fd >= 0) { ::close(fd); fd = -1; } }
+    ~DownPeer() { release(); }
+};
+
+struct Seat {
+    std::uint32_t               index;
+    std::unique_ptr<Node2Host>  host;
+    std::mutex                  guard;
+    FakeVM*                     vm = nullptr;
+    std::unique_ptr<Engine>     engine;
+    std::unique_ptr<Driver>     driver;
+    std::thread                 thread;
+    std::map<std::uint64_t, std::uint64_t> rounds;  // height → round it was decided in, here
+};
+
+std::unique_ptr<Seat> make_seat(std::uint32_t i, std::uint16_t port = 0) {
+    auto s   = std::make_unique<Seat>();
+    s->index = i;
+    HostConfig cfg;
+    cfg.index      = i;
+    cfg.port       = port;
+    cfg.sk         = g_keys[i].sk;
+    cfg.pk         = g_keys[i].pk;
+    cfg.validators = g_set;
+    cfg.wave       = WaveConfig{kN, 4, 4};
+    cfg.link       = g_names->link(i);
+    s->host        = std::make_unique<Node2Host>(std::move(cfg));
+    auto vm        = std::make_unique<FakeVM>(i);
+    s->vm          = vm.get();
+    s->engine      = std::make_unique<Engine>(std::move(vm), *s->host, s->guard, Binding::Transport);
+    Seat* raw      = s.get();
+    s->driver      = std::make_unique<Driver>(*s->engine, *s->host, i, kN, kDeadline,
+                                         Driver::Hooks{
+                                             .between = [raw] { raw->host->pump(); },
+                                             .ask     = nullptr,
+                                             .stop    = nullptr,
+                                             .now     = nullptr,
+                                         });
+    s->host->on(kBlockMsgType, [raw](const std::vector<std::uint8_t>& b) { raw->driver->offer(b); });
+    return s;
+}
+
+// Each seat works heights until every running seat holds `target` or `stop`.
+void run(std::vector<Seat*> seats, std::uint64_t target, std::atomic<bool>& stop) {
+    for (auto* s : seats)
+        s->thread = std::thread([s, target, &stop, seats] {
+            while (!stop.load()) {
+                bool all = true;
+                for (auto* o : seats) all &= o->engine->height() >= target;
+                if (all) break;
+                const auto o = s->driver->height(std::chrono::milliseconds(200));
+                if (o.decided) s->rounds[o.decided->block->height()] = o.round;
+            }
+            // Keep answering votes until the others are done too.
+            const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            while (!stop.load() && std::chrono::steady_clock::now() < until) {
+                s->host->pump();
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+        });
+}
+
+void join(std::vector<Seat*> seats) {
+    for (auto* s : seats) if (s->thread.joinable()) s->thread.join();
+}
+
+bool same_chain(const std::vector<Seat*>& seats, std::uint64_t through) {
+    for (std::uint64_t h = 0; h <= through; ++h) {
+        const auto& a = seats[0]->vm->chain();
+        if (a.size() <= h) return false;
+        for (auto* s : seats) {
+            const auto& c = s->vm->chain();
+            if (c.size() <= h || c[h]->id() != a[h]->id()) return false;
+        }
+    }
+    return true;
+}
+
+void form(std::vector<Seat*> seats, const std::map<std::uint32_t, PeerAddr>& configured) {
+    std::vector<std::thread> t;
+    for (auto* s : seats) t.emplace_back([s, &configured] { s->host->connect_mesh(configured, 3000); });
+    for (auto& x : t) x.join();
+}
+
+}  // namespace
+
+int main() {
+    std::printf("=============== node — view change: a dead proposer costs a round ===============\n");
+    for (std::uint32_t i = 0; i < kN; ++i) g_keys.push_back(make_key(std::uint8_t(0x30 + i)));
+    for (const auto& k : g_keys) g_set.push_back({k.pk, kStake});
+    g_names = std::make_unique<test::Names>(kN);
+
+    // [A] all five up
+    {
+        std::vector<std::unique_ptr<Seat>> own;
+        std::map<std::uint32_t, PeerAddr>  configured;
+        for (std::uint32_t i = 0; i < kN; ++i) {
+            own.push_back(make_seat(i));
+            configured[i] = PeerAddr{"127.0.0.1", own.back()->host->listen_bind()};
+        }
+        std::vector<Seat*> seats;
+        for (auto& s : own) seats.push_back(s.get());
+        form(seats, configured);
+        std::atomic<bool> stop{false};
+        constexpr std::uint64_t kH = 6;
+        run(seats, kH, stop);
+        join(seats);
+        check(same_chain(seats, kH), "[A] five seats hold one chain through height 6");
+        bool own_turn = true;
+        for (std::uint64_t h = 2; h <= kH; ++h)
+            own_turn &= seats[0]->vm->chain().size() > h &&
+                        seats[0]->vm->chain()[h]->builder() == Driver::proposer(h, 0, kN);
+        check(own_turn, "[A] every height after 1 was built by its round-0 proposer");
+    }
+
+    // [B] seat 4 never runs
+    {
+        std::vector<std::unique_ptr<Seat>> own;
+        std::map<std::uint32_t, PeerAddr>  configured;
+        for (std::uint32_t i = 0; i < 4; ++i) {
+            own.push_back(make_seat(i));
+            configured[i] = PeerAddr{"127.0.0.1", own.back()->host->listen_bind()};
+        }
+        DownPeer down;
+        configured[4] = PeerAddr{"127.0.0.1", down.port};
+        std::vector<Seat*> seats;
+        for (auto& s : own) seats.push_back(s.get());
+        form(seats, configured);
+        std::atomic<bool> stop{false};
+        constexpr std::uint64_t kH = 7;  // heights 4 names seat 4
+        const auto t0 = std::chrono::steady_clock::now();
+        run(seats, kH, stop);
+        join(seats);
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - t0).count();
+        check(same_chain(seats, kH), "[B] four live seats hold one chain through height 7");
+        const auto& c = seats[0]->vm->chain();
+        bool moved = c.size() > 4 && c[4]->builder() != 4 && c[4]->builder() == Driver::proposer(4, 1, kN);
+        check(moved, "[B] height 4 (seat 4's) was built by seat 0, the round-1 proposer");
+        // Height 1's parent is genesis, made at time 0, so its round is however
+        // many deadlines have passed since — the same count on every seat, and
+        // not 0. Every later height starts its rounds at its parent's time.
+        bool others = true;
+        std::string built;
+        for (std::uint64_t h = 1; h <= kH && h < c.size(); ++h) {
+            built += std::to_string(c[h]->builder());
+            if (h >= 2 && h % kN != 4) others &= c[h]->builder() == Driver::proposer(h, 0, kN);
+        }
+        std::printf("  [B] builders of heights 1..7: %s\n", built.c_str());
+        check(others, "[B] every other height after 1 was built by its round-0 proposer");
+        std::printf("  [B] 7 heights with one dead proposer in %lld ms (round %d ms)\n", (long long)ms, kDeadline);
+    }
+
+    // [C] seats 3 and 4 down, then seat 3 returns
+    {
+        std::vector<std::unique_ptr<Seat>> own;
+        std::map<std::uint32_t, PeerAddr>  configured;
+        for (std::uint32_t i = 0; i < 3; ++i) {
+            own.push_back(make_seat(i));
+            configured[i] = PeerAddr{"127.0.0.1", own.back()->host->listen_bind()};
+        }
+        DownPeer d3, d4;
+        configured[3] = PeerAddr{"127.0.0.1", d3.port};
+        configured[4] = PeerAddr{"127.0.0.1", d4.port};
+        std::vector<Seat*> seats;
+        for (auto& s : own) seats.push_back(s.get());
+        form(seats, configured);
+
+        std::atomic<bool> stop{false};
+        run(seats, 3, stop);
+        std::this_thread::sleep_for(std::chrono::milliseconds(kDeadline * 6));
+        bool none = true;
+        for (auto* s : seats) none &= s->engine->height() == 0;
+        check(none, "[C] three of five decide nothing over six rounds, and accept nothing");
+
+        // Seat 3 starts on its configured address and re-links.
+        d3.release();
+        own.push_back(make_seat(3, d3.port));
+        Seat* s3 = own.back().get();
+        s3->host->listen_bind();
+        s3->host->connect_mesh(configured, 3000);
+        std::vector<Seat*> four = seats;
+        four.push_back(s3);
+        run({s3}, 3, stop);
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+        bool done = false;
+        while (!done && std::chrono::steady_clock::now() < until) {
+            done = true;
+            for (auto* s : four) done &= s->engine->height() >= 3;
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        stop.store(true);
+        join(four);
+        check(done && same_chain(four, 3), "[C] with seat 3 back, four seats decide heights 1..3 on one chain");
+    }
+
+    std::printf("---------------------------------------------------------------------------\n");
+    if (g_fail) { std::printf("==== node VIEW CHANGE: FAIL (%d) ====\n", g_fail); return 1; }
+    std::printf("==== node VIEW CHANGE: PASS ====\n");
+    return 0;
+}
