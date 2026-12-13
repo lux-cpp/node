@@ -36,8 +36,10 @@ namespace {
 // How far ahead a block may be and still be kept, and how many are kept.
 constexpr std::uint64_t kAhead    = 8;
 constexpr std::size_t   kMaxLater = 16;
-// Blocks offered between two passes; past this a peer is flooding, not proposing.
-constexpr std::size_t kMaxOffered = 256;
+// Blocks kept per sender: an honest seat sends one per height per round.
+constexpr std::size_t kPerSeat = 2;
+// The sender this node files its own kept blocks under.
+constexpr std::uint32_t kSelf = 0xfffffffeu;
 // Blocks read per pass (each read executes the block), and blocks judged of no
 // use remembered per round by digest, so a flood costs a bounded read rate and
 // 32 bytes a block.
@@ -45,8 +47,10 @@ constexpr std::size_t kReadsPerPass = 8;
 constexpr std::size_t kMaxJudged    = 4096;
 }  // namespace
 
-void Driver::offer(std::vector<std::uint8_t> bytes) {
-    if (offered_.size() < kMaxOffered) offered_.push_back(std::move(bytes));
+void Driver::offer(std::uint32_t from, std::vector<std::uint8_t> bytes) {
+    auto& q = offered_[from];
+    if (q.size() >= kPerSeat) q.pop_front();  // the newest is the one that matters
+    q.push_back(std::move(bytes));
 }
 
 Driver::Digest Driver::digest(std::span<const std::uint8_t> b) {
@@ -58,30 +62,36 @@ Driver::Digest Driver::digest(std::span<const std::uint8_t> b) {
 void Driver::absorb(std::uint64_t h) {
     bool        ahead = false;
     std::size_t read  = 0;
-    std::size_t i     = 0;
-    for (; i < offered_.size() && read < kReadsPerPass; ++i) {
-        auto& b = offered_[i];
-        // Seats re-offer what they hold every round, and reading a block is
-        // executing it, so a block already judged this round is not read again:
-        // the one held, one refused, or one that was of no use.
-        if (b == held_) continue;
-        const auto key = digest(b);
-        if (judged_.count(key)) continue;
-        ++read;
-        const auto p = engine_.peek(b);
-        if (p && p->height > h && p->height <= h + kAhead) {
-            ahead = true;
-            if (later_.size() < kMaxLater && std::find(later_.begin(), later_.end(), b) == later_.end())
-                later_.push_back(std::move(b));
-        } else if (p && p->height == h && p->child && held_.empty()) {
-            held_  = std::move(b);
-            built_ = false;
-            continue;  // held, not judged: it may be refused, then read again next round
+    // One block from each sender in turn, until the pass's reads are spent or
+    // nothing is left: no sender gets more than its share of the reads.
+    for (bool any = true; any && read < kReadsPerPass;) {
+        any = false;
+        for (auto it = offered_.begin(); it != offered_.end() && read < kReadsPerPass;) {
+            if (it->second.empty()) { it = offered_.erase(it); continue; }
+            auto b = std::move(it->second.front());
+            it->second.pop_front();
+            ++it;
+            any = true;
+            // Seats re-offer what they hold every round, and reading a block is
+            // executing it, so a block already judged this round is not read again:
+            // the one held, one refused, or one that was of no use.
+            if (b == held_) continue;
+            const auto key = digest(b);
+            if (judged_.count(key)) continue;
+            ++read;
+            const auto p = engine_.peek(b);
+            if (p && p->height > h && p->height <= h + kAhead) {
+                ahead = true;
+                if (later_.size() < kMaxLater && std::find(later_.begin(), later_.end(), b) == later_.end())
+                    later_.push_back(std::move(b));
+            } else if (p && p->height == h && p->child && held_.empty()) {
+                held_  = std::move(b);
+                built_ = false;
+                continue;  // held, not judged: it may be refused, then read again next round
+            }
+            if (judged_.size() < kMaxJudged) judged_.insert(key);
         }
-        if (judged_.size() < kMaxJudged) judged_.insert(key);
     }
-    // What was not read this pass waits for the next.
-    offered_.erase(offered_.begin(), offered_.begin() + std::ptrdiff_t(i));
     if (ahead && hooks_.ask) hooks_.ask();
 }
 
@@ -102,7 +112,7 @@ Driver::Outcome Driver::height(std::chrono::milliseconds wait) {
         tried_  = ~0ull;
         held_h_ = h;
         // Blocks kept from when this height was in the future are offers now.
-        for (auto& b : later_) offer(std::move(b));
+        for (auto& b : later_) offered_[kSelf].push_back(std::move(b));  // ≤ kMaxLater
         later_.clear();
     }
 

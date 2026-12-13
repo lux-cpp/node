@@ -155,6 +155,8 @@ std::optional<Decided> Engine::settle(const std::shared_ptr<Block>& blk, int dea
     for (int attempt = 0;; ++attempt) {
         try {
             const std::lock_guard<std::mutex> lock(guard_);
+            // An earlier try the chain applied, whose answer was lost, is done.
+            if (attempt > 0 && vm_->last_accepted() == blk->id()) break;
             blk->accept();
             break;
         } catch (const std::exception&) {

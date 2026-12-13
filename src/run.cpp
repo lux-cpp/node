@@ -56,6 +56,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -521,14 +522,18 @@ int run(std::span<const Spec> specs, int argc, char** argv) {
     // Proposed blocks arrive here and wait to be executed. Only the bytes are
     // kept — parsing is execution, and it happens on the driver's thread where
     // the chain is single-threaded, never on the pump.
-    std::vector<std::vector<std::uint8_t>> inbox;
-    std::mutex                             inbox_mu;
-    std::function<void(std::vector<std::uint8_t>)> driver_offer = [](std::vector<std::uint8_t>) {};
-    // Bounded: past it a peer is flooding, and what it floods is dropped.
-    constexpr std::size_t kInbox = 256, kHeard = 1024;
-    host.on(kBlockMsgType, [&](const std::vector<std::uint8_t>& raw) {
+    // Kept per sender, its two newest: one seat sending many blocks crowds out
+    // only itself (the Driver reads senders in turn too).
+    std::map<std::uint32_t, std::deque<std::vector<std::uint8_t>>> inbox;
+    std::mutex                                                     inbox_mu;
+    std::function<void(std::uint32_t, std::vector<std::uint8_t>)>  driver_offer =
+        [](std::uint32_t, std::vector<std::uint8_t>) {};
+    constexpr std::size_t kHeard = 1024;  // past it a peer is flooding, and what it floods is dropped
+    host.on(kBlockMsgType, [&](std::uint32_t seat, const std::vector<std::uint8_t>& raw) {
         const std::lock_guard<std::mutex> lock(inbox_mu);
-        if (inbox.size() < kInbox) inbox.push_back(raw);
+        auto& q = inbox[seat];
+        if (q.size() >= 2) q.pop_front();
+        q.push_back(raw);
     });
 
     host.on(kTxMsgType, [&](const std::vector<std::uint8_t>& raw) {
@@ -659,18 +664,19 @@ int run(std::span<const Spec> specs, int argc, char** argv) {
                               share();
                               sync.serve();
                               sync.ask();  // at most every 250 ms a height; a vote may miss its certificate
-                              std::vector<std::vector<std::uint8_t>> in;
+                              std::map<std::uint32_t, std::deque<std::vector<std::uint8_t>>> in;
                               {
                                   const std::lock_guard<std::mutex> lock(inbox_mu);
                                   in.swap(inbox);
                               }
-                              for (auto& b : in) driver_offer(std::move(b));
+                              for (auto& [seat, q] : in)
+                                  for (auto& b : q) driver_offer(seat, std::move(b));
                           },
                       .ask  = [&] { sync.ask(); },
                       .stop = [&] { return g_stop.load(); },
                       .now  = nullptr,
                   });
-    driver_offer = [&](std::vector<std::uint8_t> b) { driver.offer(std::move(b)); };
+    driver_offer = [&](std::uint32_t seat, std::vector<std::uint8_t> b) { driver.offer(seat, std::move(b)); };
 
     sync.ask();  // a seat that restarted may already be behind
     int rc = 0;
@@ -681,7 +687,18 @@ int run(std::span<const Spec> specs, int argc, char** argv) {
                           : std::chrono::milliseconds(deadline_ms * (n + 1));
     for (long produced = 0; !g_stop.load() && (blocks == 0 || produced < blocks);) {
         const std::uint64_t height = engine.height() + 1;
-        const auto          o      = driver.height(wait);
+        Driver::Outcome     o;
+        try {
+            o = driver.height(wait);
+        } catch (const std::exception& e) {
+            // The chain could not take a height the committee decided: nothing
+            // this node does next would be right, so it says why and stops.
+            std::printf("node %ld: height %llu: chain failed: %s — stopping\n", index,
+                        static_cast<unsigned long long>(height), e.what());
+            std::fflush(stdout);
+            rc = 3;
+            break;
+        }
         if (g_stop.load()) break;
         if (!o.advanced) {
             if (blocks != 0) {

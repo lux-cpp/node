@@ -66,6 +66,8 @@
 
 #include <array>
 #include <chrono>
+#include <deque>
+#include <map>
 #include <cstdint>
 #include <functional>
 #include <optional>
@@ -90,8 +92,10 @@ public:
     Driver(Engine& engine, Node2Host& host, std::uint32_t index, std::uint32_t n,
            int deadline_ms, Hooks hooks);
 
-    // A block arrived from a peer. Queued; acted on in the driver's own thread.
-    void offer(std::vector<std::uint8_t> bytes);
+    // A block arrived from seat `from`. Queued; acted on in the driver's own
+    // thread. Each seat keeps only its two newest, and seats are read in turn,
+    // so one seat sending many blocks crowds out only itself.
+    void offer(std::uint32_t from, std::vector<std::uint8_t> bytes);
 
     // Which seat proposes height h in round r.
     static std::uint32_t proposer(std::uint64_t h, std::uint64_t r, std::uint32_t n) noexcept {
@@ -126,7 +130,7 @@ private:
     std::int64_t  edge_ns_;
     Hooks         hooks_;
 
-    std::vector<std::vector<std::uint8_t>> offered_;
+    std::map<std::uint32_t, std::deque<std::vector<std::uint8_t>>> offered_;  // by sender
     std::vector<std::vector<std::uint8_t>> later_;     // blocks for heights after this one
     std::set<Digest>                       judged_;    // blocks refused or of no use, this round
     std::uint64_t                          judged_r_ = ~0ull;

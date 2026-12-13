@@ -23,6 +23,8 @@
 //   [F] height 1 split: seat 0 holds block B, seats 1..4 hold C. C certifies
 //       with four votes; seat 0's vote on B times out and stays pending, seat 0
 //       takes C from its peers, and B is rejected there exactly once.
+//   [G] seat 4 floods every peer with unique blocks for later heights and never
+//       votes: the four honest seats still decide heights 1..4.
 
 #include "lux/node/driver.hpp"
 #include "lux/node/engine.hpp"
@@ -277,7 +279,8 @@ std::unique_ptr<Seat> make_seat(std::uint32_t i, std::uint16_t port = 0) {
                                              .stop    = nullptr,
                                              .now     = nullptr,
                                          });
-    s->host->on(kBlockMsgType, [raw](const std::vector<std::uint8_t>& b) { raw->driver->offer(b); });
+    s->host->on(kBlockMsgType,
+                [raw](std::uint32_t seat, const std::vector<std::uint8_t>& b) { raw->driver->offer(seat, b); });
     return s;
 }
 
@@ -489,9 +492,9 @@ int main() {
         form(seats, configured);
         const Id g = seats[0]->vm->last_accepted();
         for (auto* s : seats) {
-            s->driver->offer({1, 2, 3});
-            s->driver->offer(FakeVM::encode(1, g, now_ns(), FakeBlock::kBad));
-            s->driver->offer(FakeVM::encode(1, Id{}, now_ns(), 0));  // not a child of the tip
+            s->driver->offer(100, {1, 2, 3});
+            s->driver->offer(101, FakeVM::encode(1, g, now_ns(), FakeBlock::kBad));
+            s->driver->offer(102, FakeVM::encode(1, Id{}, now_ns(), 0));  // not a child of the tip
         }
         g_dry.store(true);
         std::atomic<bool> stop{false};
@@ -529,8 +532,8 @@ int main() {
         const Id   g = seats[0]->vm->last_accepted();
         const auto B = FakeVM::encode(1, g, now_ns(), 7);
         const auto C = FakeVM::encode(1, g, now_ns(), 8);
-        seats[0]->driver->offer(B);
-        for (std::uint32_t i = 1; i < kN; ++i) seats[i]->driver->offer(C);
+        seats[0]->driver->offer(100, B);
+        for (std::uint32_t i = 1; i < kN; ++i) seats[i]->driver->offer(100, C);
         g_dry.store(true);  // nobody builds a third block; B and C are the height
         std::atomic<bool> stop{false};
         run(seats, 1, stop);
@@ -544,6 +547,49 @@ int main() {
         std::printf("  [F] rejects: B %d, C %d\n", b_drops, c_drops);
         check(seats[0]->vm->drops(bid) == 1 && b_drops == 1, "[F] B rejected exactly once, on seat 0, its only voter");
         check(c_drops == 0, "[F] C, the block decided, rejected nowhere");
+    }
+
+    // [G] one seat floods
+    {
+        std::vector<std::unique_ptr<Seat>> own;
+        std::map<std::uint32_t, PeerAddr>  configured;
+        for (std::uint32_t i = 0; i < kN; ++i) {
+            own.push_back(make_seat(i));
+            configured[i] = PeerAddr{"127.0.0.1", own.back()->host->listen_bind()};
+        }
+        std::vector<Seat*> all;
+        for (auto& s : own) all.push_back(s.get());
+        form(all, configured);
+        std::vector<Seat*> honest(all.begin(), all.begin() + 4);
+        Seat*              bad = all[4];
+        std::atomic<bool>  stop{false};
+        std::atomic<long>  sent{0};
+        std::thread flood([bad, &stop, &sent] {
+            std::uint64_t k = 0;
+            while (!stop.load()) {
+                for (int j = 0; j < 64; ++j, ++k) {
+                    Id junk{};
+                    std::memcpy(junk.data(), &k, 8);
+                    bad->host->gossip(kBlockMsgType, FakeVM::encode(2 + k % 6, junk, std::int64_t(k), 4));
+                    ++sent;
+                }
+                bad->host->pump();
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        });
+        run(honest, 4, stop);
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        bool done = false;
+        while (!done && std::chrono::steady_clock::now() < until) {
+            done = true;
+            for (auto* s : honest) done &= s->vm->height() >= 4;
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        stop.store(true);
+        join(honest);
+        flood.join();
+        std::printf("  [G] %ld forged blocks sent\n", sent.load());
+        check(done && same_chain(honest, 4), "[G] under a flood from seat 4, four seats decide heights 1..4");
     }
 
     std::printf("  %d blocks rejected across all cases\n", g_rejects.load());
