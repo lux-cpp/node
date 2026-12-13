@@ -110,7 +110,11 @@ public:
     // A block that arrived from a peer: parse it (which EXECUTES it and derives
     // this node's own root) and decide it. Same loop, different source of the
     // block — which is the only difference between proposing and following.
-    std::optional<Decided> follow(std::span<const std::uint8_t> block_bytes, int deadline_ms);
+    // `refused`, when given, is set when the chain refused the block itself —
+    // it does not parse, or its own verify rejects it — as distinct from a
+    // block that was voted on and did not certify in time.
+    std::optional<Decided> follow(std::span<const std::uint8_t> block_bytes, int deadline_ms,
+                                  bool* refused = nullptr);
 
     // Decide a block this caller already has. `advance` is build-then-decide and
     // `follow` is parse-then-decide; a proposer that must PUBLISH the block
@@ -125,6 +129,36 @@ public:
     // nothing changed — unless the block is the child of this node's tip at
     // the next height and its chain verifies it.
     bool adopt(std::span<const std::uint8_t> block_bytes);
+
+    // The height a block's bytes name, if this node's chain can read them, and
+    // whether the block is a child of this node's tip.
+    struct Peek {
+        std::uint64_t height = 0;
+        bool          child  = false;
+    };
+    std::optional<Peek> peek(std::span<const std::uint8_t> block_bytes);
+
+    // Put this engine under a driver that works a height over several rounds
+    // (driver.hpp). Two things change, and they belong together:
+    //
+    //   `idle` runs every pass of an open vote. A vote takes up to a deadline,
+    //   and a node that only pumped votes for that long would answer no peer
+    //   that is catching up and take no height already decided. If what runs
+    //   there moves the tip to this block's height or past it, the vote ends.
+    //
+    //   A vote that times out KEEPS its block pending instead of rejecting it:
+    //   the driver puts the same block to a vote again next round, and a
+    //   rejected block cannot come back (Go's reject is terminal). The pending
+    //   block is re-voted as the same object, never re-read, and it is rejected
+    //   exactly when another block takes its height.
+    void drive(std::function<void()> idle) {
+        idle_  = std::move(idle);
+        drive_ = true;
+    }
+
+    // The parent's timestamp for the next height, Unix ns; nullopt when the
+    // chain cannot say right now.
+    std::optional<std::int64_t> tip_time();
 
     // The accepted block at `height`, for a peer that is catching up.
     std::shared_ptr<Block> at(std::uint64_t height);
@@ -166,13 +200,20 @@ private:
     // so a block it gives up on is a block that will never be accepted, and its
     // transactions belong back in the pool rather than in a block nobody has.
     std::optional<Decided> settle(const std::shared_ptr<Block>&, int deadline_ms,
-                                  const std::function<void()>& after_submit);
+                                  const std::function<void()>& after_submit,
+                                  bool* refused = nullptr);
 
     std::unique_ptr<VM> vm_;
     Node2Host&          host_;
     std::mutex&         guard_;
     Binding             binding_;
     Id                  set_root_;
+    std::function<void()>  idle_;
+    bool                   drive_ = false;
+    std::shared_ptr<Block> pending_;  // under drive(): the block voted on and not yet decided
+
+    // The tip moved: a pending block that is not the tip's is given up, once.
+    void settle_pending();
 };
 
 }  // namespace lux::node

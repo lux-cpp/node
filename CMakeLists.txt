@@ -194,6 +194,8 @@ add_library(node STATIC
     src/mesh.cpp          # the socket dance
     src/node_host.cpp     # one Party driven over that mesh
     src/engine.cpp        # execute → decide → accept, for any VM
+    src/driver.cpp        # one height, by rounds, so a dead proposer costs a round
+    src/sync.cpp          # a seat that fell behind takes what its committee decided
     src/network.cpp       # which chain aliases this node's network owns
     src/rpc.cpp           # HTTP JSON-RPC, and the relay to a chain's own server
     src/run.cpp           # a node on one network's spec
@@ -272,7 +274,7 @@ target_compile_options(lux-join PRIVATE -Wall -Wextra)
 #                   and driven through a height over ZAP
 enable_testing()
 
-set(NODE_TESTS frame_reader wire_vector mesh_transport mesh_formation node_cluster node_liveness boot_floor hostile_decode set_root committee chain_route archive_proxy pq_handshake pq_vector run engine kms)
+set(NODE_TESTS frame_reader wire_vector mesh_transport mesh_formation node_cluster node_liveness view_change boot_floor hostile_decode set_root committee chain_route archive_proxy pq_handshake pq_vector run engine kms)
 foreach(_t ${NODE_TESTS})
     add_executable(${_t}_test test/${_t}_test.cpp)
     target_link_libraries(${_t}_test PRIVATE node)

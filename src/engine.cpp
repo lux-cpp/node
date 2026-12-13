@@ -3,6 +3,7 @@
 
 #include "lux/node/engine.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <mutex>
 #include <thread>
@@ -52,8 +53,11 @@ lux::consensus::VotePosition Engine::position(const Block& b) const {
 }
 
 std::optional<Decided> Engine::settle(const std::shared_ptr<Block>& blk, int deadline_ms,
-                                      const std::function<void()>& after_submit) {
-    if (!blk) return std::nullopt;
+                                      const std::function<void()>& after_submit, bool* refused) {
+    if (!blk) {
+        if (refused) *refused = true;
+        return std::nullopt;
+    }
 
     // THE GATE. Every signed message this node produces passes through here —
     // proposed, followed or decided — so the refusal to act as a caught-up
@@ -65,7 +69,17 @@ std::optional<Decided> Engine::settle(const std::shared_ptr<Block>& blk, int dea
     // is where a peer's claimed root, having disagreed with ours, stops. It is
     // a DROP, not a rejection: the block never reached consensus, so it is
     // holding nothing that reject() would give back, and Go drops it here too.
-    if (!blk->verify()) return std::nullopt;
+    // A pending block was verified when it was first voted on, and has been
+    // neither accepted nor rejected since, so it is not read again.
+    bool ok = blk == pending_;
+    if (!ok) {
+        const std::lock_guard<std::mutex> lock(guard_);
+        ok = blk->verify();  // Remote::verify reads a refusal as false, never throws
+    }
+    if (!ok) {
+        if (refused) *refused = true;
+        return std::nullopt;
+    }
 
     const auto pos = position(*blk);
     host_.submit(pos);
@@ -88,31 +102,69 @@ std::optional<Decided> Engine::settle(const std::shared_ptr<Block>& blk, int dea
     // and that is Go's precondition for Reject, reached by a shorter road.
     auto abandon = [&]() -> std::optional<Decided> {
         const std::lock_guard<std::mutex> lock(guard_);
-        blk->reject();
+        if (pending_ == blk) pending_.reset();
+        try {
+            blk->reject();
+        } catch (const std::exception&) {
+            // The chain's link failed; the block is given up here regardless.
+        }
         return std::nullopt;
     };
+    if (drive_ && pending_ != blk) {
+        // One pending block at a time; a driver never votes on two at one
+        // height, so one left over lost its height.
+        const std::lock_guard<std::mutex> lock(guard_);
+        if (pending_) {
+            try { pending_->reject(); } catch (const std::exception&) {}
+        }
+        pending_ = blk;
+    }
 
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::milliseconds(deadline_ms);
     while (!host_.isFinal(pos.block_id)) {
         host_.round(pos.block_id);  // β-confirmation rounds → sign + broadcast once decided
         host_.pump();               // drain peers' votes into the gate
-        if (std::chrono::steady_clock::now() >= deadline) return abandon();
+        if (idle_) {
+            idle_();
+            // The tip reached this block's height without this vote: the
+            // committee decided the height and this node took it, and whatever
+            // took it settled the pending block (settle_pending).
+            if (vm_->last_accepted_height() >= blk->height()) return std::nullopt;
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            if (drive_) return std::nullopt;  // still pending; voted on again next round
+            return abandon();
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
 
     // Certified ⇒ decided. accept() takes the witness AND advances the
     // decided-height frontier, so this validator can never sign a sibling here.
     auto cert = host_.accept(pos);
-    if (!cert) return abandon();
+    if (!cert) {
+        if (drive_) return std::nullopt;  // still pending, as for a timeout
+        return abandon();
+    }
 
     // Only now does the chain's tip move: the VM is told the block was decided,
     // by a certificate, after that certificate verified. This is a write to the
-    // chain, so it — and not the wait above it — is what takes the lock.
-    {
-        const std::lock_guard<std::mutex> lock(guard_);
-        blk->accept();
+    // chain, so it — and not the wait above it — is what takes the lock. The
+    // height is decided whatever the chain's link does, so a failed accept is
+    // tried again, and the block is never rejected from here on.
+    for (int attempt = 0;; ++attempt) {
+        try {
+            const std::lock_guard<std::mutex> lock(guard_);
+            // An earlier try the chain applied, whose answer was lost, is done.
+            if (attempt > 0 && vm_->last_accepted() == blk->id()) break;
+            blk->accept();
+            break;
+        } catch (const std::exception&) {
+            if (attempt >= 20) throw;  // the chain is gone; the daemon says so and stops
+            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        }
     }
+    if (pending_ == blk) pending_.reset();
     return Decided{blk, *cert};
 }
 
@@ -149,7 +201,8 @@ std::optional<Decided> Engine::advance(int deadline_ms) {
     return propose([](std::span<const std::uint8_t>) {}, deadline_ms);
 }
 
-std::optional<Decided> Engine::follow(std::span<const std::uint8_t> bytes, int deadline_ms) {
+std::optional<Decided> Engine::follow(std::span<const std::uint8_t> bytes, int deadline_ms,
+                                      bool* refused) {
     // Parsing IS executing, so it is a call into the VM and takes the lock.
     // Deciding, below it, does not. And for the same reason as propose(), the
     // gate is asked before the execution rather than after it.
@@ -161,34 +214,86 @@ std::optional<Decided> Engine::follow(std::span<const std::uint8_t> bytes, int d
     std::shared_ptr<Block> blk;
     {
         const std::lock_guard<std::mutex> lock(guard_);
-        try {
-            blk = vm_->parse(bytes);
-        } catch (const std::exception&) {
-            blk = nullptr;
+        const auto b = pending_ ? pending_->bytes() : std::span<const std::uint8_t>{};
+        if (pending_ && std::equal(b.begin(), b.end(), bytes.begin(), bytes.end())) {
+            blk = pending_;
+        } else {
+            try {
+                blk = vm_->parse(bytes);
+            } catch (const std::exception&) {
+                blk = nullptr;
+            }
         }
     }
-    return settle(blk, deadline_ms, nullptr);
+    return settle(blk, deadline_ms, nullptr, refused);
 }
 
 bool Engine::adopt(std::span<const std::uint8_t> bytes) {
     const std::lock_guard<std::mutex> lock(guard_);
     std::shared_ptr<Block> blk;
-    try {
-        blk = vm_->parse(bytes);
-    } catch (const std::exception&) {
-        return false;
+    // The pending block, if these are its bytes, is the one object for them:
+    // read and verified already, and it is the one the plugin knows.
+    if (pending_) {
+        const auto b = pending_->bytes();
+        if (std::equal(b.begin(), b.end(), bytes.begin(), bytes.end())) blk = pending_;
+    }
+    if (!blk) {
+        try {
+            blk = vm_->parse(bytes);
+        } catch (const std::exception&) {
+            return false;
+        }
     }
     if (!blk || blk->height() != vm_->last_accepted_height() + 1 ||
         blk->parent() != vm_->last_accepted())
         return false;
     try {
-        if (!blk->verify()) return false;
+        if (blk != pending_ && !blk->verify()) return false;
         blk->accept();
     } catch (const std::exception&) {
         return false;
     }
     host_.finalized(blk->height());
+    settle_pending();
     return true;
+}
+
+void Engine::settle_pending() {
+    // Called with guard_ held, after the tip moved by adopt(). pending_ is
+    // otherwise touched only by settle(), and adopt() runs on the same thread —
+    // the driver's, through `idle` or between heights — so it needs no lock of
+    // its own.
+    if (!pending_ || vm_->last_accepted_height() < pending_->height()) return;
+    const auto p = std::move(pending_);
+    pending_.reset();
+    // The tip IS the pending block (taken from peers): accepted already, and a
+    // reject would undo it. Otherwise another block took its height, and
+    // rejecting it is what hands its transactions back to the pool. A tip past
+    // its height is decided against it too: its own child was never built.
+    if (vm_->last_accepted_height() == p->height() && vm_->last_accepted() == p->id()) return;
+    try {
+        p->reject();
+    } catch (const std::exception&) {
+    }
+}
+
+std::optional<std::int64_t> Engine::tip_time() {
+    const std::lock_guard<std::mutex> lock(guard_);
+    try {
+        if (const auto tip = vm_->get(vm_->last_accepted())) return tip->time();
+    } catch (const std::exception&) {
+    }
+    return std::nullopt;
+}
+
+std::optional<Engine::Peek> Engine::peek(std::span<const std::uint8_t> bytes) {
+    const std::lock_guard<std::mutex> lock(guard_);
+    try {
+        const auto blk = vm_->parse(bytes);
+        if (blk) return Peek{blk->height(), blk->parent() == vm_->last_accepted()};
+    } catch (const std::exception&) {
+    }
+    return std::nullopt;
 }
 
 std::shared_ptr<Block> Engine::at(std::uint64_t height) {
