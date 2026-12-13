@@ -22,7 +22,10 @@
 // every later round, so a block that reached only some seats reaches the rest.
 // Any seat may re-offer, so the sender of a block says nothing about it; the
 // block's place on the chain and the chain's own verify do. A block the chain
-// refuses is let go and never held again at that height. A seat that holds a
+// refuses is let go for the rest of the round (a refusal may be the link to the
+// chain failing, not its verdict). A held block that times out stays pending in
+// the Engine and is voted on again, never rejected while it can still win
+// (Engine::drive). A seat that holds a
 // block never builds another. The consensus Party refuses to sign two blocks at
 // one height (proofs/no_double_finalize.tex); holding is what keeps honest
 // seats converging on one block rather than spreading their votes over several.
@@ -42,7 +45,8 @@
 //
 // THE CLOCK. Rounds are read against the parent's timestamp, so a chain that
 // stamps blocks in whole seconds starts every round up to a second late, on
-// every seat alike. A seat whose clock runs ahead of the parent's builder reads
+// every seat alike; a chain that does not stamp (time 0) gives rounds counted
+// from 1970, still alike on every seat. A seat whose clock runs ahead of the parent's builder reads
 // a later round; the edge absorbs differences under a quarter deadline. That
 // the chain refuses a child stamped before its parent, or far in the future, is
 // the chain's rule and is assumed here.
@@ -64,6 +68,7 @@
 #include <cstdint>
 #include <functional>
 #include <optional>
+#include <set>
 #include <span>
 #include <vector>
 
@@ -107,7 +112,7 @@ public:
     Outcome height(std::chrono::milliseconds wait);
 
 private:
-    void absorb(std::uint64_t h);
+    bool absorb(std::uint64_t h);  // true when a block for a later height arrived
     void let_go();
 
     Engine&       engine_;
@@ -120,7 +125,9 @@ private:
 
     std::vector<std::vector<std::uint8_t>> offered_;
     std::vector<std::vector<std::uint8_t>> later_;     // blocks for heights after this one
-    std::vector<std::vector<std::uint8_t>> refused_;   // blocks the chain refused at held_h_
+    std::vector<std::vector<std::uint8_t>> refused_;   // blocks the chain refused this round
+    std::uint64_t                          refused_r_ = ~0ull;
+    std::set<std::vector<std::uint8_t>>    seen_;      // blocks of no use this round
     std::chrono::steady_clock::time_point  asked_at_{};       // the last time this node asked, holding nothing
     std::vector<std::uint8_t>              held_;      // the block this node holds for held_h_
     std::uint64_t                          held_h_ = 0;

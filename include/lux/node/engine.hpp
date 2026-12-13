@@ -138,12 +138,27 @@ public:
     };
     std::optional<Peek> peek(std::span<const std::uint8_t> block_bytes);
 
-    // Run while a vote is open, every pass of the wait. A vote takes up to a
-    // deadline, and a node that only pumped votes for that long would answer no
-    // peer that is catching up and take no block its committee already decided.
-    // If what runs here moves the tip past the block being voted on, the vote
-    // ends: the height is decided.
-    void idle(std::function<void()> fn) { idle_ = std::move(fn); }
+    // Put this engine under a driver that works a height over several rounds
+    // (driver.hpp). Two things change, and they belong together:
+    //
+    //   `idle` runs every pass of an open vote. A vote takes up to a deadline,
+    //   and a node that only pumped votes for that long would answer no peer
+    //   that is catching up and take no height already decided. If what runs
+    //   there moves the tip to this block's height or past it, the vote ends.
+    //
+    //   A vote that times out KEEPS its block pending instead of rejecting it:
+    //   the driver puts the same block to a vote again next round, and a
+    //   rejected block cannot come back (Go's reject is terminal). The pending
+    //   block is re-voted as the same object, never re-read, and it is rejected
+    //   exactly when another block takes its height.
+    void drive(std::function<void()> idle) {
+        idle_  = std::move(idle);
+        drive_ = true;
+    }
+
+    // The parent's timestamp for the next height, Unix ns; nullopt when the
+    // chain cannot say right now.
+    std::optional<std::int64_t> tip_time();
 
     // The accepted block at `height`, for a peer that is catching up.
     std::shared_ptr<Block> at(std::uint64_t height);
@@ -193,7 +208,12 @@ private:
     std::mutex&         guard_;
     Binding             binding_;
     Id                  set_root_;
-    std::function<void()> idle_;
+    std::function<void()>  idle_;
+    bool                   drive_ = false;
+    std::shared_ptr<Block> pending_;  // under drive(): the block voted on and not yet decided
+
+    // The tip moved: a pending block that is not the tip's is given up, once.
+    void settle_pending();
 };
 
 }  // namespace lux::node

@@ -9,11 +9,6 @@ namespace lux::node {
 
 namespace {
 
-// Bounds on what peers can make this node hold between two serve() calls.
-constexpr std::size_t kMaxQueued = 64;
-// Distinct blocks for one height: an honest committee gives one, so this only
-// caps what faulty seats can make this node remember.
-constexpr std::size_t kMaxOffers = 16;
 
 std::vector<std::uint8_t> u64(std::uint64_t v) {
     std::vector<std::uint8_t> b(8);
@@ -32,12 +27,16 @@ std::uint64_t read_u64(const std::vector<std::uint8_t>& b) {
 Sync::Sync(Engine& engine, Node2Host& host, std::uint32_t n,
            std::function<void(std::uint64_t, std::size_t)> took)
     : engine_(engine), host_(host), faulty_((std::size_t(n) - 1) / 3), took_(std::move(took)) {
+    // One ask per seat between passes — its latest. Answering costs a read of
+    // the chain and a block on the wire, so a seat cannot buy more of either by
+    // asking faster.
     host_.on(kSyncAskMsgType, [this](std::uint32_t seat, const std::vector<std::uint8_t>& p) {
-        if (p.size() == 8 && asked_.size() < kMaxQueued) asked_.emplace_back(seat, read_u64(p));
+        if (p.size() == 8) asked_[seat] = read_u64(p);
     });
     host_.on(kSyncGiveMsgType, [this](std::uint32_t seat, const std::vector<std::uint8_t>& p) {
-        if (p.size() > 8 && read_u64(p) == engine_.height() + 1 && given_.size() < kMaxQueued)
-            given_.emplace_back(seat, std::vector<std::uint8_t>(p.begin() + 8, p.end()));
+        // Likewise one give per seat between passes, its latest.
+        if (p.size() > 8 && read_u64(p) == engine_.height() + 1)
+            given_[seat] = std::vector<std::uint8_t>(p.begin() + 8, p.end());
     });
 }
 
@@ -51,8 +50,8 @@ void Sync::ask() {
 }
 
 void Sync::serve() {
-    std::vector<std::pair<std::uint32_t, std::uint64_t>>             a;
-    std::vector<std::pair<std::uint32_t, std::vector<std::uint8_t>>> g;
+    std::map<std::uint32_t, std::uint64_t>                           a;
+    std::map<std::uint32_t, std::vector<std::uint8_t>>               g;
     a.swap(asked_);
     g.swap(given_);
     for (const auto& [seat, h] : a) {
@@ -70,19 +69,20 @@ void Sync::serve() {
             offers_.clear();
             offers_h_ = h;
         }
-        auto it = offers_.find(bytes);
-        if (it == offers_.end()) {
-            if (offers_.size() >= kMaxOffers) continue;
-            it = offers_.emplace(std::move(bytes), std::set<std::uint32_t>{}).first;
-        }
-        it->second.insert(seat);
-        if (it->second.size() <= faulty_) continue;
-        const std::size_t seats = it->second.size();
-        if (!engine_.adopt(it->first)) {
-            offers_.erase(it);
+        // Each seat's latest give counts once: at most n entries, and no seat
+        // can crowd out the block the others gave.
+        offers_[seat] = std::move(bytes);
+        const auto& mine = offers_[seat];
+        std::size_t same = 0;
+        for (const auto& [_, b] : offers_) same += b == mine;
+        if (same <= faulty_) continue;
+        const auto block = mine;
+        if (!engine_.adopt(block)) {
+            for (auto it = offers_.begin(); it != offers_.end();)
+                it = it->second == block ? offers_.erase(it) : std::next(it);
             continue;
         }
-        if (took_) took_(engine_.height(), seats);
+        if (took_) took_(engine_.height(), same);
         ask();  // the next one, if the committee is further still
         break;  // what else was given named the height just taken
     }

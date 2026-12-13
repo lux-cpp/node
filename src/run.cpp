@@ -503,7 +503,7 @@ int run(std::span<const Spec> specs, int argc, char** argv) {
         const auto& p = call.contains("params") ? call["params"] : Rpc::Json();
         if (!p.is_array() || p.empty() || !p[0].is_string()) return;
         const std::lock_guard<std::mutex> lock(pool_mu);
-        admitted.push_back(p[0].get<std::string>());
+        if (admitted.size() < 1024) admitted.push_back(p[0].get<std::string>());
     });
     rpc.start();
     std::printf("node %ld: mode light node (frontier resident)\n", index);
@@ -524,9 +524,11 @@ int run(std::span<const Spec> specs, int argc, char** argv) {
     std::vector<std::vector<std::uint8_t>> inbox;
     std::mutex                             inbox_mu;
     std::function<void(std::vector<std::uint8_t>)> driver_offer = [](std::vector<std::uint8_t>) {};
+    // Bounded: past it a peer is flooding, and what it floods is dropped.
+    constexpr std::size_t kInbox = 256, kHeard = 1024;
     host.on(kBlockMsgType, [&](const std::vector<std::uint8_t>& raw) {
         const std::lock_guard<std::mutex> lock(inbox_mu);
-        inbox.push_back(raw);
+        if (inbox.size() < kInbox) inbox.push_back(raw);
     });
 
     host.on(kTxMsgType, [&](const std::vector<std::uint8_t>& raw) {
@@ -536,12 +538,12 @@ int run(std::span<const Spec> specs, int argc, char** argv) {
         for (std::size_t i = 2; i < raw.size(); ++i)
             if (!std::isxdigit(raw[i])) return;
         const std::lock_guard<std::mutex> lock(pool_mu);
-        heard.emplace_back(raw.begin(), raw.end());
+        if (heard.size() < kHeard) heard.emplace_back(raw.begin(), raw.end());
     });
-    // Each heard transaction is a call into the chain, so a pass hands it at
-    // most kPerPass and leaves the rest for the next: votes are not kept waiting
-    // behind a burst.
-    constexpr std::size_t kPerPass = 64;
+    // Each heard transaction is a call into the chain, and a pass runs inside a
+    // vote too, so a pass hands it at most kPerPass and leaves the rest for the
+    // next: votes are not kept waiting behind a burst or a slow chain.
+    constexpr std::size_t kPerPass = 4;
     auto share = [&] {
         std::vector<std::string> out, in;
         {
@@ -555,10 +557,20 @@ int run(std::span<const Spec> specs, int argc, char** argv) {
         for (const auto& t : out)
             if (t.size() <= kMaxMeshFrame)
                 host.gossip(kTxMsgType, std::vector<std::uint8_t>(t.begin(), t.end()));
-        for (const auto& t : in)
+        // And a pass spends at most 50 ms on the chain: a slow one gets the
+        // rest next pass, not this pass's votes.
+        const auto t0 = std::chrono::steady_clock::now();
+        for (std::size_t i = 0; i < in.size(); ++i) {
+            if (std::chrono::steady_clock::now() - t0 > std::chrono::milliseconds(50)) {
+                const std::lock_guard<std::mutex> lock(pool_mu);
+                heard.insert(heard.begin(), std::make_move_iterator(in.begin() + std::ptrdiff_t(i)),
+                             std::make_move_iterator(in.end()));
+                break;
+            }
             (void)rpc.post(own, Rpc::Json{{"jsonrpc", "2.0"}, {"id", 1},
                                           {"method", "eth_sendRawTransaction"},
-                                          {"params", Rpc::Json::array({t})}}.dump());
+                                          {"params", Rpc::Json::array({in[i]})}}.dump());
+        }
     };
 
     const std::size_t reached = host.connect_mesh(peers, int(deadline_ms));
@@ -616,6 +628,10 @@ int run(std::span<const Spec> specs, int argc, char** argv) {
         std::fflush(stdout);
         while (!g_stop.load()) {
             host.pump();
+            {
+                const std::lock_guard<std::mutex> lock(inbox_mu);
+                inbox.clear();  // no height is worked here, so no block is kept
+            }
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
         }
         std::printf("node %ld: stopping at height %llu\n", index,
@@ -636,6 +652,7 @@ int run(std::span<const Spec> specs, int argc, char** argv) {
                               host.pump();
                               share();
                               sync.serve();
+                              sync.ask();  // at most every 250 ms a height; a vote may miss its certificate
                               std::vector<std::vector<std::uint8_t>> in;
                               {
                                   const std::lock_guard<std::mutex> lock(inbox_mu);

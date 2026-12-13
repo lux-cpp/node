@@ -758,7 +758,12 @@ Does NOT yet, in the order it matters:
   stay split. Only a proposer that was alive and unheard can cause that.
   Two of five seats down stops the chain until one returns: a Quasar
   certificate needs more than two thirds, which is four of five. A seat holds
-  only a child of its tip, and lets go of a block its chain refuses.
+  only a child of its tip, and lets go of a block its chain refuses (for a
+  round: a refusal may be the link failing). Under the Driver a vote that times
+  out keeps its block PENDING (`Engine::drive`) and votes on it again next
+  round; it is rejected only when another block takes its height, because the
+  plugin's reject is terminal. Liveness is against crashed seats: a proposer
+  that sends different blocks to different seats can split a height for good.
 - **Signing record across restarts.** The Party's record of what it signed at a
   height is in memory. A seat restarting mid-height may sign that height again:
   one such seat is within the faults a certificate tolerates, two restarting at
@@ -786,11 +791,12 @@ in front of the whole committee works: any seat takes any write.
 
 A seat behind its committee asks for the next height it lacks (`0x14`, the
 height); every seat that has it gives the block back to that seat alone
-(`0x15`, the height and the bytes). The asker takes a block only when
-`(n-1)/3 + 1` seats — more than can be faulty — gave the same bytes, then
+(`0x15`, the height and the bytes). The asker counts each seat's latest give
+once, and takes a block only when `(n-1)/3 + 1` seats — more than can be
+faulty, counted by seat, so weight 1 each — gave the same bytes, then
 its own chain parses and verifies it and the height is marked decided so the
-seat never signs a sibling (`Sync`, sync.hpp). It asks at boot, twice a second
-while it holds nothing, on any block for a later height, after a vote that
+seat never signs a sibling (`Sync`, sync.hpp). It asks at boot, every 250 ms while working a height (a vote can miss its
+certificate, which is broadcast once), twice a second while it holds nothing, on any block for a later height, after a vote that
 timed out, and after each block it takes, so a restarted seat walks up to the
 tip without a reset. Asks are answered while a vote is open too
 (`Engine::idle`): the seats a straggler asks are usually mid-vote. A seat that

@@ -23,7 +23,6 @@
 #include <cstdint>
 #include <functional>
 #include <map>
-#include <set>
 #include <utility>
 #include <vector>
 
@@ -48,10 +47,10 @@ private:
     std::size_t   faulty_;
     std::function<void(std::uint64_t, std::size_t)> took_;
 
-    std::vector<std::pair<std::uint32_t, std::uint64_t>>             asked_;
-    std::vector<std::pair<std::uint32_t, std::vector<std::uint8_t>>> given_;
-    // Distinct blocks given for offers_h_, and the seats that gave each.
-    std::map<std::vector<std::uint8_t>, std::set<std::uint32_t>>     offers_;
+    std::map<std::uint32_t, std::uint64_t>                           asked_;  // seat → height
+    std::map<std::uint32_t, std::vector<std::uint8_t>>               given_;  // seat → block
+    // For offers_h_: each seat's latest give.
+    std::map<std::uint32_t, std::vector<std::uint8_t>>               offers_;
     std::uint64_t                                                    offers_h_ = 0;
     std::uint64_t                                                    asked_h_  = 0;
     std::chrono::steady_clock::time_point                            asked_at_{};

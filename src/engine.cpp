@@ -3,6 +3,7 @@
 
 #include "lux/node/engine.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <mutex>
 #include <thread>
@@ -68,7 +69,9 @@ std::optional<Decided> Engine::settle(const std::shared_ptr<Block>& blk, int dea
     // is where a peer's claimed root, having disagreed with ours, stops. It is
     // a DROP, not a rejection: the block never reached consensus, so it is
     // holding nothing that reject() would give back, and Go drops it here too.
-    if (!blk->verify()) {
+    // A pending block was verified when it was first voted on, and has been
+    // neither accepted nor rejected since, so it is not read again.
+    if (blk != pending_ && !blk->verify()) {
         if (refused) *refused = true;
         return std::nullopt;
     }
@@ -94,9 +97,19 @@ std::optional<Decided> Engine::settle(const std::shared_ptr<Block>& blk, int dea
     // and that is Go's precondition for Reject, reached by a shorter road.
     auto abandon = [&]() -> std::optional<Decided> {
         const std::lock_guard<std::mutex> lock(guard_);
+        if (pending_ == blk) pending_.reset();
         blk->reject();
         return std::nullopt;
     };
+    if (drive_ && pending_ != blk) {
+        // One pending block at a time; a driver never votes on two at one
+        // height, so one left over lost its height.
+        const std::lock_guard<std::mutex> lock(guard_);
+        if (pending_) {
+            try { pending_->reject(); } catch (const std::exception&) {}
+        }
+        pending_ = blk;
+    }
 
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::milliseconds(deadline_ms);
@@ -105,16 +118,15 @@ std::optional<Decided> Engine::settle(const std::shared_ptr<Block>& blk, int dea
         host_.pump();               // drain peers' votes into the gate
         if (idle_) {
             idle_();
-            // The tip moved past this block's height: the committee decided the
-            // height and this node took it. If it took THIS block, the block is
-            // accepted and rejecting it would undo that; otherwise it lost.
-            if (vm_->last_accepted_height() >= blk->height()) {
-                if (const auto took = at(blk->height()); took && took->id() == blk->id())
-                    return std::nullopt;
-                return abandon();
-            }
+            // The tip reached this block's height without this vote: the
+            // committee decided the height and this node took it, and whatever
+            // took it settled the pending block (settle_pending).
+            if (vm_->last_accepted_height() >= blk->height()) return std::nullopt;
         }
-        if (std::chrono::steady_clock::now() >= deadline) return abandon();
+        if (std::chrono::steady_clock::now() >= deadline) {
+            if (drive_) return std::nullopt;  // still pending; voted on again next round
+            return abandon();
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
 
@@ -122,6 +134,7 @@ std::optional<Decided> Engine::settle(const std::shared_ptr<Block>& blk, int dea
     // decided-height frontier, so this validator can never sign a sibling here.
     auto cert = host_.accept(pos);
     if (!cert) return abandon();
+    if (pending_ == blk) pending_.reset();
 
     // Only now does the chain's tip move: the VM is told the block was decided,
     // by a certificate, after that certificate verified. This is a write to the
@@ -179,10 +192,15 @@ std::optional<Decided> Engine::follow(std::span<const std::uint8_t> bytes, int d
     std::shared_ptr<Block> blk;
     {
         const std::lock_guard<std::mutex> lock(guard_);
-        try {
-            blk = vm_->parse(bytes);
-        } catch (const std::exception&) {
-            blk = nullptr;
+        const auto b = pending_ ? pending_->bytes() : std::span<const std::uint8_t>{};
+        if (pending_ && std::equal(b.begin(), b.end(), bytes.begin(), bytes.end())) {
+            blk = pending_;
+        } else {
+            try {
+                blk = vm_->parse(bytes);
+            } catch (const std::exception&) {
+                blk = nullptr;
+            }
         }
     }
     return settle(blk, deadline_ms, nullptr, refused);
@@ -191,22 +209,56 @@ std::optional<Decided> Engine::follow(std::span<const std::uint8_t> bytes, int d
 bool Engine::adopt(std::span<const std::uint8_t> bytes) {
     const std::lock_guard<std::mutex> lock(guard_);
     std::shared_ptr<Block> blk;
-    try {
-        blk = vm_->parse(bytes);
-    } catch (const std::exception&) {
-        return false;
+    // The pending block, if these are its bytes, is the one object for them:
+    // read and verified already, and it is the one the plugin knows.
+    if (pending_) {
+        const auto b = pending_->bytes();
+        if (std::equal(b.begin(), b.end(), bytes.begin(), bytes.end())) blk = pending_;
+    }
+    if (!blk) {
+        try {
+            blk = vm_->parse(bytes);
+        } catch (const std::exception&) {
+            return false;
+        }
     }
     if (!blk || blk->height() != vm_->last_accepted_height() + 1 ||
         blk->parent() != vm_->last_accepted())
         return false;
     try {
-        if (!blk->verify()) return false;
+        if (blk != pending_ && !blk->verify()) return false;
         blk->accept();
     } catch (const std::exception&) {
         return false;
     }
     host_.finalized(blk->height());
+    settle_pending();
     return true;
+}
+
+void Engine::settle_pending() {
+    // Called with guard_ held, after the tip moved by adopt().
+    if (!pending_ || vm_->last_accepted_height() < pending_->height()) return;
+    const auto p = std::move(pending_);
+    pending_.reset();
+    // The tip IS the pending block (taken from peers): accepted already, and a
+    // reject would undo it. Otherwise another block took its height, and
+    // rejecting it is what hands its transactions back to the pool. A tip past
+    // its height is decided against it too: its own child was never built.
+    if (vm_->last_accepted_height() == p->height() && vm_->last_accepted() == p->id()) return;
+    try {
+        p->reject();
+    } catch (const std::exception&) {
+    }
+}
+
+std::optional<std::int64_t> Engine::tip_time() {
+    const std::lock_guard<std::mutex> lock(guard_);
+    try {
+        if (const auto tip = vm_->get(vm_->last_accepted())) return tip->time();
+    } catch (const std::exception&) {
+    }
+    return std::nullopt;
 }
 
 std::optional<Engine::Peek> Engine::peek(std::span<const std::uint8_t> bytes) {

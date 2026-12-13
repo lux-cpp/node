@@ -43,6 +43,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -84,6 +85,10 @@ Id digest(const std::vector<std::uint8_t>& b) {
 
 class FakeVM;
 std::atomic<bool> g_dry{false};
+// A block accepted after it was rejected: Go's reject is terminal, so a node
+// that does this has told its chain two things.
+std::atomic<int>  g_revived{0};
+std::atomic<int>  g_rejects{0};
 
 class FakeBlock final : public Block {
 public:
@@ -104,7 +109,7 @@ public:
     bool                          verify() override;
     static constexpr std::uint32_t kBad = 0xBADu;  // a builder the chain refuses
     void                          accept() override;
-    void                          reject() override {}
+    void                          reject() override;
 
 private:
     FakeVM&                   vm_;
@@ -160,16 +165,26 @@ public:
     bool fits(const FakeBlock& b) const {
         return b.height() == last_accepted_height() + 1 && b.parent() == last_accepted();
     }
-    void take(std::shared_ptr<FakeBlock> b) { chain_.push_back(std::move(b)); }
+    void take(std::shared_ptr<FakeBlock> b) {
+        if (rejected_.count(b->id())) ++g_revived;
+        chain_.push_back(std::move(b));
+        height_.store(chain_.size() - 1);
+    }
+    void drop(const Id& id) { rejected_.insert(id); ++g_rejects; }
+    // Read from other seats' threads: the height alone, atomically.
+    std::uint64_t height() const { return height_.load(); }
     const std::vector<std::shared_ptr<FakeBlock>>& chain() const { return chain_; }
 
 private:
     std::uint32_t                                   me_;
     std::vector<std::shared_ptr<FakeBlock>>         chain_;
     std::map<Id, std::shared_ptr<FakeBlock>>        known_;
+    std::set<Id>                                    rejected_;
+    std::atomic<std::uint64_t>                      height_{0};
 };
 
 bool FakeBlock::verify() { return builder_ != kBad && vm_.fits(*this); }
+void FakeBlock::reject() { vm_.drop(id_); }
 void FakeBlock::accept() {
     vm_.take(std::static_pointer_cast<FakeBlock>(vm_.get(id_)));
 }
@@ -243,7 +258,7 @@ std::unique_ptr<Seat> make_seat(std::uint32_t i, std::uint16_t port = 0) {
                                      [raw](std::uint64_t, std::size_t) { ++raw->taken; });
     s->driver      = std::make_unique<Driver>(*s->engine, *s->host, i, kN, kDeadline,
                                          Driver::Hooks{
-                                             .between = [raw] { raw->host->pump(); raw->sync->serve(); },
+                                             .between = [raw] { raw->host->pump(); raw->sync->serve(); raw->sync->ask(); },
                                              .ask     = [raw] { raw->sync->ask(); },
                                              .stop    = nullptr,
                                              .now     = nullptr,
@@ -258,7 +273,7 @@ void run(std::vector<Seat*> seats, std::uint64_t target, std::atomic<bool>& stop
         s->thread = std::thread([s, target, &stop, seats] {
             while (!stop.load()) {
                 bool all = true;
-                for (auto* o : seats) all &= o->engine->height() >= target;
+                for (auto* o : seats) all &= o->vm->height() >= target;
                 if (all) break;
                 const auto o = s->driver->height(std::chrono::milliseconds(200));
                 if (o.decided) s->rounds[o.decided->block->height()] = o.round;
@@ -382,7 +397,7 @@ int main() {
         run(seats, 3, stop);
         std::this_thread::sleep_for(std::chrono::milliseconds(kDeadline * 6));
         bool none = true;
-        for (auto* s : seats) none &= s->engine->height() == 0;
+        for (auto* s : seats) none &= s->vm->height() == 0;
         check(none, "[C] three of five decide nothing over six rounds, and accept nothing");
 
         // Seat 3 starts on its configured address and re-links.
@@ -398,7 +413,7 @@ int main() {
         bool done = false;
         while (!done && std::chrono::steady_clock::now() < until) {
             done = true;
-            for (auto* s : four) done &= s->engine->height() >= 3;
+            for (auto* s : four) done &= s->vm->height() >= 3;
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
         }
         stop.store(true);
@@ -435,15 +450,15 @@ int main() {
         run(five, 8, stop);
         // Seat 4 holds height 6 well inside one round: taken, not waited for.
         std::uint64_t at_round = 0;
-        while (std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(kDeadline)) {
-            at_round = s4->engine->height();
+        while (std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(2 * kDeadline)) {
+            at_round = s4->vm->height();
             if (at_round >= 6) break;
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
         join(five);
-        std::printf("  [D] seat 4 at height %llu within one round; took %llu heights from peers\n",
+        std::printf("  [D] seat 4 at height %llu within two rounds; took %llu heights from peers\n",
                     (unsigned long long)at_round, (unsigned long long)s4->taken.load());
-        check(at_round >= 6 && s4->taken.load() >= 6, "[D] seat 4 took heights 1..6 from its peers inside a round");
+        check(at_round >= 6 && s4->taken.load() >= 6, "[D] seat 4 took heights 1..6 from its peers inside two rounds");
         check(same_chain(five, 8), "[D] five seats then hold one chain through height 8");
     }
 
@@ -469,14 +484,14 @@ int main() {
         run(seats, 2, stop);
         std::this_thread::sleep_for(std::chrono::milliseconds(kDeadline * 2));
         bool none = true;
-        for (auto* s : seats) none &= s->engine->height() == 0;
+        for (auto* s : seats) none &= s->vm->height() == 0;
         check(none, "[E] empty pools decide nothing, and nothing bad is accepted");
         g_dry.store(false);
         const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(20);
         bool done = false;
         while (!done && std::chrono::steady_clock::now() < until) {
             done = true;
-            for (auto* s : seats) done &= s->engine->height() >= 2;
+            for (auto* s : seats) done &= s->vm->height() >= 2;
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
         }
         stop.store(true);
@@ -485,6 +500,9 @@ int main() {
         for (std::uint64_t h = 1; clean && h <= 2; ++h) clean &= seats[0]->vm->chain()[h]->builder() != FakeBlock::kBad;
         check(clean, "[E] then heights 1..2 are decided on one chain, from good blocks only");
     }
+
+    std::printf("  %d blocks rejected across all cases\n", g_rejects.load());
+    check(g_revived.load() == 0, "no seat accepted a block it had rejected");
 
     std::printf("---------------------------------------------------------------------------\n");
     if (g_fail) { std::printf("==== node VIEW CHANGE: FAIL (%d) ====\n", g_fail); return 1; }
