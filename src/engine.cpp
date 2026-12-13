@@ -71,7 +71,12 @@ std::optional<Decided> Engine::settle(const std::shared_ptr<Block>& blk, int dea
     // holding nothing that reject() would give back, and Go drops it here too.
     // A pending block was verified when it was first voted on, and has been
     // neither accepted nor rejected since, so it is not read again.
-    if (blk != pending_ && !blk->verify()) {
+    bool ok = blk == pending_;
+    if (!ok) {
+        const std::lock_guard<std::mutex> lock(guard_);
+        ok = blk->verify();  // Remote::verify reads a refusal as false, never throws
+    }
+    if (!ok) {
         if (refused) *refused = true;
         return std::nullopt;
     }
@@ -98,7 +103,11 @@ std::optional<Decided> Engine::settle(const std::shared_ptr<Block>& blk, int dea
     auto abandon = [&]() -> std::optional<Decided> {
         const std::lock_guard<std::mutex> lock(guard_);
         if (pending_ == blk) pending_.reset();
-        blk->reject();
+        try {
+            blk->reject();
+        } catch (const std::exception&) {
+            // The chain's link failed; the block is given up here regardless.
+        }
         return std::nullopt;
     };
     if (drive_ && pending_ != blk) {
@@ -133,16 +142,27 @@ std::optional<Decided> Engine::settle(const std::shared_ptr<Block>& blk, int dea
     // Certified ⇒ decided. accept() takes the witness AND advances the
     // decided-height frontier, so this validator can never sign a sibling here.
     auto cert = host_.accept(pos);
-    if (!cert) return abandon();
-    if (pending_ == blk) pending_.reset();
+    if (!cert) {
+        if (drive_) return std::nullopt;  // still pending, as for a timeout
+        return abandon();
+    }
 
     // Only now does the chain's tip move: the VM is told the block was decided,
     // by a certificate, after that certificate verified. This is a write to the
-    // chain, so it — and not the wait above it — is what takes the lock.
-    {
-        const std::lock_guard<std::mutex> lock(guard_);
-        blk->accept();
+    // chain, so it — and not the wait above it — is what takes the lock. The
+    // height is decided whatever the chain's link does, so a failed accept is
+    // tried again, and the block is never rejected from here on.
+    for (int attempt = 0;; ++attempt) {
+        try {
+            const std::lock_guard<std::mutex> lock(guard_);
+            blk->accept();
+            break;
+        } catch (const std::exception&) {
+            if (attempt >= 20) throw;  // the chain is gone; the daemon says so and stops
+            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        }
     }
+    if (pending_ == blk) pending_.reset();
     return Decided{blk, *cert};
 }
 
@@ -237,7 +257,10 @@ bool Engine::adopt(std::span<const std::uint8_t> bytes) {
 }
 
 void Engine::settle_pending() {
-    // Called with guard_ held, after the tip moved by adopt().
+    // Called with guard_ held, after the tip moved by adopt(). pending_ is
+    // otherwise touched only by settle(), and adopt() runs on the same thread —
+    // the driver's, through `idle` or between heights — so it needs no lock of
+    // its own.
     if (!pending_ || vm_->last_accepted_height() < pending_->height()) return;
     const auto p = std::move(pending_);
     pending_.reset();

@@ -64,6 +64,7 @@
 #include "lux/node/engine.hpp"
 #include "lux/node/node_host.hpp"
 
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -112,7 +113,9 @@ public:
     Outcome height(std::chrono::milliseconds wait);
 
 private:
-    bool absorb(std::uint64_t h);  // true when a block for a later height arrived
+    using Digest = std::array<std::uint8_t, 32>;
+    static Digest digest(std::span<const std::uint8_t>);
+    void absorb(std::uint64_t h);
     void let_go();
 
     Engine&       engine_;
@@ -125,9 +128,8 @@ private:
 
     std::vector<std::vector<std::uint8_t>> offered_;
     std::vector<std::vector<std::uint8_t>> later_;     // blocks for heights after this one
-    std::vector<std::vector<std::uint8_t>> refused_;   // blocks the chain refused this round
-    std::uint64_t                          refused_r_ = ~0ull;
-    std::set<std::vector<std::uint8_t>>    seen_;      // blocks of no use this round
+    std::set<Digest>                       judged_;    // blocks refused or of no use, this round
+    std::uint64_t                          judged_r_ = ~0ull;
     std::chrono::steady_clock::time_point  asked_at_{};       // the last time this node asked, holding nothing
     std::vector<std::uint8_t>              held_;      // the block this node holds for held_h_
     std::uint64_t                          held_h_ = 0;

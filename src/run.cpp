@@ -540,38 +540,44 @@ int run(std::span<const Spec> specs, int argc, char** argv) {
         const std::lock_guard<std::mutex> lock(pool_mu);
         if (heard.size() < kHeard) heard.emplace_back(raw.begin(), raw.end());
     });
-    // Each heard transaction is a call into the chain, and a pass runs inside a
-    // vote too, so a pass hands it at most kPerPass and leaves the rest for the
-    // next: votes are not kept waiting behind a burst or a slow chain.
-    constexpr std::size_t kPerPass = 4;
+    // Admitted transactions go out on the mesh from the driver's thread, which
+    // owns the mesh. Heard ones are handed to the chain from a thread of their
+    // own: each is a call that can wait seconds on a slow chain, and the driver
+    // runs inside votes.
     auto share = [&] {
-        std::vector<std::string> out, in;
+        std::vector<std::string> out;
         {
             const std::lock_guard<std::mutex> lock(pool_mu);
             out.swap(admitted);
-            const std::size_t k = std::min(heard.size(), kPerPass);
-            in.assign(std::make_move_iterator(heard.begin()),
-                      std::make_move_iterator(heard.begin() + std::ptrdiff_t(k)));
-            heard.erase(heard.begin(), heard.begin() + std::ptrdiff_t(k));
         }
         for (const auto& t : out)
             if (t.size() <= kMaxMeshFrame)
                 host.gossip(kTxMsgType, std::vector<std::uint8_t>(t.begin(), t.end()));
-        // And a pass spends at most 50 ms on the chain: a slow one gets the
-        // rest next pass, not this pass's votes.
-        const auto t0 = std::chrono::steady_clock::now();
-        for (std::size_t i = 0; i < in.size(); ++i) {
-            if (std::chrono::steady_clock::now() - t0 > std::chrono::milliseconds(50)) {
-                const std::lock_guard<std::mutex> lock(pool_mu);
-                heard.insert(heard.begin(), std::make_move_iterator(in.begin() + std::ptrdiff_t(i)),
-                             std::make_move_iterator(in.end()));
-                break;
-            }
-            (void)rpc.post(own, Rpc::Json{{"jsonrpc", "2.0"}, {"id", 1},
-                                          {"method", "eth_sendRawTransaction"},
-                                          {"params", Rpc::Json::array({in[i]})}}.dump());
-        }
     };
+    struct Poster {
+        std::atomic<bool> stop{false};
+        std::thread       thread;
+        ~Poster() {
+            stop.store(true);
+            if (thread.joinable()) thread.join();
+        }
+    } poster;
+    poster.thread = std::thread([&] {
+        while (!poster.stop.load()) {
+            std::vector<std::string> in;
+            {
+                const std::lock_guard<std::mutex> lock(pool_mu);
+                in.swap(heard);
+            }
+            for (const auto& t : in) {
+                if (poster.stop.load()) break;
+                (void)rpc.post(own, Rpc::Json{{"jsonrpc", "2.0"}, {"id", 1},
+                                              {"method", "eth_sendRawTransaction"},
+                                              {"params", Rpc::Json::array({t})}}.dump());
+            }
+            if (in.empty()) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    });
 
     const std::size_t reached = host.connect_mesh(peers, int(deadline_ms));
     // ONE LINE, ONE VOTE. A committee carries weight 1 per validator, so the

@@ -3,6 +3,7 @@
 
 #include "lux/node/driver.hpp"
 
+#include "lux/node/keccak.hpp"
 #include "lux/node/mesh_vote_transport.hpp"
 
 #include <algorithm>
@@ -37,45 +38,55 @@ constexpr std::uint64_t kAhead    = 8;
 constexpr std::size_t   kMaxLater = 16;
 // Blocks offered between two passes; past this a peer is flooding, not proposing.
 constexpr std::size_t kMaxOffered = 256;
-// Blocks judged of no use at one height, remembered so they are not read again.
-constexpr std::size_t kMaxSeen = 64;
+// Blocks read per pass (each read executes the block), and blocks judged of no
+// use remembered per round by digest, so a flood costs a bounded read rate and
+// 32 bytes a block.
+constexpr std::size_t kReadsPerPass = 8;
+constexpr std::size_t kMaxJudged    = 4096;
 }  // namespace
 
 void Driver::offer(std::vector<std::uint8_t> bytes) {
     if (offered_.size() < kMaxOffered) offered_.push_back(std::move(bytes));
 }
 
-bool Driver::absorb(std::uint64_t h) {
-    std::vector<std::vector<std::uint8_t>> in;
-    in.swap(offered_);
-    bool ahead = false;
-    for (auto& b : in) {
+Driver::Digest Driver::digest(std::span<const std::uint8_t> b) {
+    Digest d{};
+    keccak::shake256(b, d);
+    return d;
+}
+
+void Driver::absorb(std::uint64_t h) {
+    bool        ahead = false;
+    std::size_t read  = 0;
+    std::size_t i     = 0;
+    for (; i < offered_.size() && read < kReadsPerPass; ++i) {
+        auto& b = offered_[i];
         // Seats re-offer what they hold every round, and reading a block is
-        // executing it, so a block already judged at this height is not read
-        // again: the one held, one refused, or one that was no use.
-        if (b == held_ || seen_.count(b) || std::find(refused_.begin(), refused_.end(), b) != refused_.end())
-            continue;
+        // executing it, so a block already judged this round is not read again:
+        // the one held, one refused, or one that was of no use.
+        if (b == held_) continue;
+        const auto key = digest(b);
+        if (judged_.count(key)) continue;
+        ++read;
         const auto p = engine_.peek(b);
         if (p && p->height > h && p->height <= h + kAhead) {
             ahead = true;
             if (later_.size() < kMaxLater && std::find(later_.begin(), later_.end(), b) == later_.end())
                 later_.push_back(std::move(b));
-            continue;
-        }
-        if (p && p->height == h && p->child && held_.empty()) {
+        } else if (p && p->height == h && p->child && held_.empty()) {
             held_  = std::move(b);
             built_ = false;
-            continue;
+            continue;  // held, not judged: it may be refused, then read again next round
         }
-        if (seen_.size() < kMaxSeen) seen_.insert(std::move(b));
+        if (judged_.size() < kMaxJudged) judged_.insert(key);
     }
+    // What was not read this pass waits for the next.
+    offered_.erase(offered_.begin(), offered_.begin() + std::ptrdiff_t(i));
     if (ahead && hooks_.ask) hooks_.ask();
-    return ahead;
 }
 
 void Driver::let_go() {
-    if (refused_.size() >= kMaxLater) refused_.erase(refused_.begin());
-    refused_.push_back(std::move(held_));
+    judged_.insert(digest(held_));  // refused: not read again this round
     held_.clear();
     built_ = false;
     tried_ = ~0ull;
@@ -86,8 +97,7 @@ Driver::Outcome Driver::height(std::chrono::milliseconds wait) {
     const std::uint64_t h = engine_.height() + 1;
     if (held_h_ != h) {
         held_.clear();
-        refused_.clear();
-        seen_.clear();
+        judged_.clear();
         built_  = false;
         tried_  = ~0ull;
         held_h_ = h;
@@ -109,18 +119,16 @@ Driver::Outcome Driver::height(std::chrono::milliseconds wait) {
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
             continue;
         }
-        const bool ahead = absorb(h);
-
         const std::int64_t  now = hooks_.now();
         const std::uint64_t r   = round(*parent_time, now, deadline_ms_);
         out.round               = r;
         // A refusal can be the chain's link failing rather than its verdict, so
-        // it lasts a round: a refused block is read once more in the next.
-        if (r != refused_r_) {
-            refused_.clear();
-            seen_.clear();
-            refused_r_ = r;
+        // what was judged lasts a round: it is read once more in the next.
+        if (r != judged_r_) {
+            judged_.clear();
+            judged_r_ = r;
         }
+        absorb(h);
 
         std::optional<Decided> decided;
         if (!held_.empty()) {
@@ -134,9 +142,11 @@ Driver::Outcome Driver::height(std::chrono::milliseconds wait) {
                 if (refused) let_go();
                 else if (!decided && hooks_.ask) hooks_.ask();
             }
-        } else if (proposer(h, r, n_) == index_ && !ahead) {
-            // (A block for a later height says this seat is behind: it asks,
-            // and does not build on a tip its committee has left.)
+        } else if (proposer(h, r, n_) == index_) {
+            // A block for a later height proves nothing — any seat can make one —
+            // so it only makes this seat ask; it never stops it building. A
+            // stale block built here loses, and is rejected when the seat
+            // catches up (Engine::drive).
             const std::int64_t into = now - *parent_time - std::int64_t(r) * d;
             // Round 0 follows no other proposer, so only its end is kept clear.
             // An empty pool builds nothing, and asking costs a call into the

@@ -20,6 +20,9 @@
 //   [E] a seat is handed garbage and a block its chain refuses for height 1
 //       before anything else, and the pools are empty for two rounds: nothing is
 //       decided while empty, nothing bad is held, and height 1 is then decided.
+//   [F] height 1 split: seat 0 holds block B, seats 1..4 hold C. C certifies
+//       with four votes; seat 0's vote on B times out and stays pending, seat 0
+//       takes C from its peers, and B is rejected there exactly once.
 
 #include "lux/node/driver.hpp"
 #include "lux/node/engine.hpp"
@@ -89,6 +92,7 @@ std::atomic<bool> g_dry{false};
 // that does this has told its chain two things.
 std::atomic<int>  g_revived{0};
 std::atomic<int>  g_rejects{0};
+std::atomic<int>  g_unaccepted{0};  // a reject of a block already on the chain
 
 class FakeBlock final : public Block {
 public:
@@ -170,7 +174,16 @@ public:
         chain_.push_back(std::move(b));
         height_.store(chain_.size() - 1);
     }
-    void drop(const Id& id) { rejected_.insert(id); ++g_rejects; }
+    void drop(const Id& id) {
+        for (auto& b : chain_) if (b->id() == id) ++g_unaccepted;
+        rejected_.insert(id);
+        ++g_rejects;
+        ++drops_[id];
+    }
+    int drops(const Id& id) const {
+        const auto d = drops_.find(id);
+        return d == drops_.end() ? 0 : d->second;
+    }
     // Read from other seats' threads: the height alone, atomically.
     std::uint64_t height() const { return height_.load(); }
     const std::vector<std::shared_ptr<FakeBlock>>& chain() const { return chain_; }
@@ -180,6 +193,7 @@ private:
     std::vector<std::shared_ptr<FakeBlock>>         chain_;
     std::map<Id, std::shared_ptr<FakeBlock>>        known_;
     std::set<Id>                                    rejected_;
+    std::map<Id, int>                               drops_;
     std::atomic<std::uint64_t>                      height_{0};
 };
 
@@ -501,7 +515,39 @@ int main() {
         check(clean, "[E] then heights 1..2 are decided on one chain, from good blocks only");
     }
 
+    // [F] a split height: the pending loser is rejected once, the winner never
+    {
+        std::vector<std::unique_ptr<Seat>> own;
+        std::map<std::uint32_t, PeerAddr>  configured;
+        for (std::uint32_t i = 0; i < kN; ++i) {
+            own.push_back(make_seat(i));
+            configured[i] = PeerAddr{"127.0.0.1", own.back()->host->listen_bind()};
+        }
+        std::vector<Seat*> seats;
+        for (auto& s : own) seats.push_back(s.get());
+        form(seats, configured);
+        const Id   g = seats[0]->vm->last_accepted();
+        const auto B = FakeVM::encode(1, g, now_ns(), 7);
+        const auto C = FakeVM::encode(1, g, now_ns(), 8);
+        seats[0]->driver->offer(B);
+        for (std::uint32_t i = 1; i < kN; ++i) seats[i]->driver->offer(C);
+        g_dry.store(true);  // nobody builds a third block; B and C are the height
+        std::atomic<bool> stop{false};
+        run(seats, 1, stop);
+        join(seats);
+        g_dry.store(false);
+        const Id bid = digest(B), cid = digest(C);
+        bool won = same_chain(seats, 1) && seats[0]->vm->chain()[1]->id() == cid;
+        check(won, "[F] every seat holds C at height 1");
+        int b_drops = 0, c_drops = 0;
+        for (auto* s : seats) { b_drops += s->vm->drops(bid); c_drops += s->vm->drops(cid); }
+        std::printf("  [F] rejects: B %d, C %d\n", b_drops, c_drops);
+        check(seats[0]->vm->drops(bid) == 1 && b_drops == 1, "[F] B rejected exactly once, on seat 0, its only voter");
+        check(c_drops == 0, "[F] C, the block decided, rejected nowhere");
+    }
+
     std::printf("  %d blocks rejected across all cases\n", g_rejects.load());
+    check(g_unaccepted.load() == 0, "no seat rejected a block on its chain");
     check(g_revived.load() == 0, "no seat accepted a block it had rejected");
 
     std::printf("---------------------------------------------------------------------------\n");
