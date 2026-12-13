@@ -349,6 +349,17 @@ void Rpc::refuse(std::string method, std::string why) {
     refused_[std::move(method)] = std::move(why);
 }
 
+void Rpc::watch(std::string method, Watch fn) {
+    watched_[std::move(method)] = std::move(fn);
+}
+
+std::string Rpc::post(const std::string& alias, const std::string& body) {
+    const auto r = relays_.find(lower(alias));
+    if (r == relays_.end()) return {};
+    const Proxied p = proxy_to_archive("http://" + r->second.first, r->second.second, body);
+    return p.ok() ? p.body : std::string();
+}
+
 void Rpc::network(Network n) {
     // Folded on the way in, once, so the whole server below compares lowercase
     // against lowercase — the same rule method() applies to a registration.
@@ -584,6 +595,30 @@ void Rpc::answer(int fd) {
                                    R"({"jsonrpc":"2.0","id":null,)"
                                    R"("error":{"code":-32000,"message":"the chain's own server did not answer"}})"));
             return;
+        }
+        // Tell the watchers what the chain took: each watched call whose answer,
+        // matched by id, carries a result.
+        if (!watched_.empty() && proxied.ok()) {
+            try {
+                const Json req = Json::parse(forward);
+                const Json out = Json::parse(proxied.body);
+                const auto calls   = req.is_array() ? req : Json::array({req});
+                const auto answers = out.is_array() ? out : Json::array({out});
+                for (const auto& call : calls) {
+                    if (!call.is_object() || !call.contains("method") || !call["method"].is_string())
+                        continue;
+                    const auto w = watched_.find(call["method"].get<std::string>());
+                    if (w == watched_.end()) continue;
+                    const Json id = call.contains("id") ? call["id"] : Json();
+                    for (const auto& a : answers)
+                        if (a.is_object() && a.contains("result") && a.contains("id") && a["id"] == id) {
+                            w->second(call);
+                            break;
+                        }
+                }
+            } catch (const std::exception&) {
+                // An answer that is not JSON admitted nothing this node can name.
+            }
         }
         if (!refusals.empty() && proxied.ok()) {
             try {

@@ -46,6 +46,7 @@
 #include <arpa/inet.h>
 
 #include <array>
+#include <cctype>
 #include <atomic>
 #include <chrono>
 #include <csignal>
@@ -55,8 +56,10 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <nlohmann/json.hpp>
 #include <sstream>
 #include <stdexcept>
@@ -503,6 +506,49 @@ int run(std::span<const Spec> specs, int argc, char** argv) {
         inbox.push_back(raw);
     });
 
+    // ── the pool is the committee's, not one seat's ─────────────────────────
+    //
+    // Only the proposer of a height builds, and it builds from ITS chain's pool.
+    // A transaction a client handed to any other seat must therefore travel: the
+    // seat whose chain admitted it sends it to every peer, and a peer hands what
+    // it hears straight to its own chain. One hop over a full mesh reaches every
+    // seat, so nothing heard is sent on. Both directions cross threads — the RPC
+    // admits on its own, the pump delivers inside consensus — so each side only
+    // queues, and the driver moves the queues between rounds.
+    std::vector<std::string> admitted, heard;
+    std::mutex               pool_mu;
+    const std::string        own = net.served.empty() ? std::string() : net.served.front();
+    rpc.watch("eth_sendRawTransaction", [&](const Rpc::Json& call) {
+        const auto& p = call.contains("params") ? call["params"] : Rpc::Json();
+        if (!p.is_array() || p.empty() || !p[0].is_string()) return;
+        const std::lock_guard<std::mutex> lock(pool_mu);
+        admitted.push_back(p[0].get<std::string>());
+    });
+    host.on(kTxMsgType, [&](const std::vector<std::uint8_t>& raw) {
+        // A peer's transaction is a 0x-prefixed hex string and nothing else; the
+        // chain decides whether it is a transaction.
+        if (raw.size() < 4 || raw[0] != '0' || raw[1] != 'x') return;
+        for (std::size_t i = 2; i < raw.size(); ++i)
+            if (!std::isxdigit(raw[i])) return;
+        const std::lock_guard<std::mutex> lock(pool_mu);
+        heard.emplace_back(raw.begin(), raw.end());
+    });
+    auto share = [&] {
+        std::vector<std::string> out, in;
+        {
+            const std::lock_guard<std::mutex> lock(pool_mu);
+            out.swap(admitted);
+            in.swap(heard);
+        }
+        for (const auto& t : out)
+            if (t.size() <= kMaxMeshFrame)
+                host.gossip(kTxMsgType, std::vector<std::uint8_t>(t.begin(), t.end()));
+        for (const auto& t : in)
+            (void)rpc.post(own, Rpc::Json{{"jsonrpc", "2.0"}, {"id", 1},
+                                          {"method", "eth_sendRawTransaction"},
+                                          {"params", Rpc::Json::array({t})}}.dump());
+    };
+
     const std::size_t reached = host.connect_mesh(peers, int(deadline_ms));
     // ONE LINE, ONE VOTE. A committee carries weight 1 per validator, so the
     // set's total is the number of validators and the reachable stake is the
@@ -531,12 +577,76 @@ int run(std::span<const Spec> specs, int argc, char** argv) {
     // verify is what refuses a block that does not execute.
     Engine engine(std::move(chainp), host, rpc.guard(), Binding::Transport, set_root);
 
+    // ── catching up ─────────────────────────────────────────────────────────
+    //
+    // A seat that was down, or slow, finds its committee heights ahead: the
+    // blocks it waits for never come, because they were proposed while it was
+    // away. It asks for the next height it lacks, every seat that decided that
+    // height gives the block back, and it takes the block once more seats than
+    // can be faulty gave the same bytes — at least one of them honest, so the
+    // block is the one the committee decided. Its own chain still verifies it.
+    // Requests and answers only queue on the pump; the driver acts on them
+    // between rounds, never inside one.
+    const std::size_t        faulty = (std::size_t(n) - 1) / 3;
+    std::vector<std::pair<std::uint32_t, std::uint64_t>>              asked;
+    std::vector<std::pair<std::uint32_t, std::vector<std::uint8_t>>>  given;
+    std::map<std::vector<std::uint8_t>, std::set<std::uint32_t>>      offers;  // for height()+1
+    auto u64 = [](std::uint64_t v) {
+        std::vector<std::uint8_t> b(8);
+        for (int i = 0; i < 8; ++i) b[std::size_t(i)] = std::uint8_t(v >> (8 * i));
+        return b;
+    };
+    auto read_u64 = [](const std::vector<std::uint8_t>& b) {
+        std::uint64_t v = 0;
+        for (int i = 7; i >= 0; --i) v = (v << 8) | b[std::size_t(i)];
+        return v;
+    };
+    host.on(kSyncAskMsgType, [&](std::uint32_t seat, const std::vector<std::uint8_t>& p) {
+        if (p.size() == 8 && asked.size() < 64) asked.emplace_back(seat, read_u64(p));
+    });
+    host.on(kSyncGiveMsgType, [&](std::uint32_t seat, const std::vector<std::uint8_t>& p) {
+        if (p.size() > 8 && read_u64(p) == engine.height() + 1 && given.size() < 64)
+            given.emplace_back(seat, std::vector<std::uint8_t>(p.begin() + 8, p.end()));
+    });
+    auto ask = [&] {
+        offers.clear();
+        host.gossip(kSyncAskMsgType, u64(engine.height() + 1));
+    };
+    auto catch_up = [&] {
+        std::vector<std::pair<std::uint32_t, std::uint64_t>>             a;
+        std::vector<std::pair<std::uint32_t, std::vector<std::uint8_t>>> g;
+        a.swap(asked);
+        g.swap(given);
+        for (const auto& [seat, h] : a) {
+            if (h == 0 || h > engine.height()) continue;
+            const auto blk = engine.at(h);
+            if (!blk) continue;
+            auto out = u64(h);
+            const auto b = blk->bytes();
+            out.insert(out.end(), b.begin(), b.end());
+            if (out.size() <= kMaxMeshFrame) (void)host.send(seat, kSyncGiveMsgType, out);
+        }
+        for (auto& [seat, bytes] : g) {
+            auto& seats = offers[bytes];
+            seats.insert(seat);
+            if (seats.size() <= faulty) continue;
+            if (!engine.adopt(bytes)) { offers.erase(bytes); continue; }
+            std::printf("node %ld: block %llu taken from %zu peers (catching up)\n", index,
+                        static_cast<unsigned long long>(engine.height()), seats.size());
+            std::fflush(stdout);
+            ask();  // the next one, if the committee is further still
+            break;  // what else was given named the height just taken
+        }
+    };
+
     // Pump the mesh for `ms`, so gossip lands and inbound blocks arrive. The one
     // place this daemon waits.
     auto settle = [&](int ms) {
         const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
         while (!g_stop.load() && std::chrono::steady_clock::now() < until) {
             host.pump();
+            share();
+            catch_up();
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
     };
@@ -571,6 +681,7 @@ int run(std::span<const Spec> specs, int argc, char** argv) {
     }
 
     // ── the chain, one height at a time ─────────────────────────────────────
+    ask();  // a seat that restarted may already be behind
     int rc = 0;
     for (long produced = 0; !g_stop.load() && (blocks == 0 || produced < blocks); ++produced) {
         const std::uint64_t height   = engine.height() + 1;
@@ -603,6 +714,8 @@ int run(std::span<const Spec> specs, int argc, char** argv) {
                                std::chrono::milliseconds(deadline_ms);
             while (!g_stop.load() && std::chrono::steady_clock::now() < until) {
                 host.pump();
+                share();
+                catch_up();
                 {
                     const std::lock_guard<std::mutex> lock(inbox_mu);
                     if (!inbox.empty()) { raw = std::move(inbox.front()); inbox.erase(inbox.begin()); }
@@ -621,6 +734,7 @@ int run(std::span<const Spec> specs, int argc, char** argv) {
             }
             std::printf("node %ld: height %llu timeout — retrying\n",
                         index, static_cast<unsigned long long>(height));
+            ask();  // the height may have been decided without this node
             settle(500);
             continue;
         }

@@ -170,4 +170,34 @@ std::optional<Decided> Engine::follow(std::span<const std::uint8_t> bytes, int d
     return settle(blk, deadline_ms, nullptr);
 }
 
+bool Engine::adopt(std::span<const std::uint8_t> bytes) {
+    const std::lock_guard<std::mutex> lock(guard_);
+    std::shared_ptr<Block> blk;
+    try {
+        blk = vm_->parse(bytes);
+    } catch (const std::exception&) {
+        return false;
+    }
+    if (!blk || blk->height() != vm_->last_accepted_height() + 1 ||
+        blk->parent() != vm_->last_accepted())
+        return false;
+    try {
+        if (!blk->verify()) return false;
+        blk->accept();
+    } catch (const std::exception&) {
+        return false;
+    }
+    host_.finalized(blk->height());
+    return true;
+}
+
+std::shared_ptr<Block> Engine::at(std::uint64_t height) {
+    const std::lock_guard<std::mutex> lock(guard_);
+    try {
+        return vm_->at(height);
+    } catch (const std::exception&) {
+        return nullptr;
+    }
+}
+
 }  // namespace lux::node

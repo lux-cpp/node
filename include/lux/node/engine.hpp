@@ -119,6 +119,16 @@ public:
     // certificate.
     std::optional<Decided> decide(const std::shared_ptr<Block>&, int deadline_ms);
 
+    // Take the next height as its committee decided it, from bytes enough
+    // peers agreed on (the caller counts them). Parse, verify, accept, and mark
+    // the height decided so this node never signs a sibling. False — and
+    // nothing changed — unless the block is the child of this node's tip at
+    // the next height and its chain verifies it.
+    bool adopt(std::span<const std::uint8_t> block_bytes);
+
+    // The accepted block at `height`, for a peer that is catching up.
+    std::shared_ptr<Block> at(std::uint64_t height);
+
     VM&       vm() noexcept { return *vm_; }
     const VM& vm() const noexcept { return *vm_; }
 

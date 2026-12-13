@@ -182,6 +182,8 @@ int Mesh::dial_once(const PeerAddr& a, std::uint32_t expect, int wait_ms) {
 }
 
 std::size_t Mesh::connect(const std::map<std::uint32_t, PeerAddr>& peers, int deadline_ms) {
+    peers_ = peers;
+    peers_.erase(index_);
     // Per-pair direction: lower index dials, higher index accepts. So this node
     // accepts from every peer with a smaller index and dials every larger one.
     std::set<std::uint32_t> awaited;   // inbound seats still open
@@ -208,13 +210,13 @@ std::size_t Mesh::connect(const std::map<std::uint32_t, PeerAddr>& peers, int de
             // peer, which is how the mesh used to believe it was complete while a
             // validator was still missing.
             if (awaited.erase(proven) == 0) { ::close(fd); continue; }
-            tx_.add_peer(fd);
+            tx_.add_peer(fd, proven);
         }
         for (std::size_t k = 0; k < pending.size();) {
             const int fd = dial_once(pending[k].second, pending[k].first,
                                      std::min({ms_until(deadline), kPeerIoTimeoutMs, kDialAttemptMs}));
             if (fd < 0) { ++k; continue; }  // not listening yet (or gone) — swept again next round
-            tx_.add_peer(fd);
+            tx_.add_peer(fd, pending[k].first);
             pending.erase(pending.begin() + static_cast<std::ptrdiff_t>(k));
         }
         if (awaited.empty() && pending.empty()) break;
@@ -223,6 +225,36 @@ std::size_t Mesh::connect(const std::map<std::uint32_t, PeerAddr>& peers, int de
     }
 
     return tx_.peer_count();
+}
+
+std::size_t Mesh::mend() {
+    if (listen_fd_ < 0 || peers_.empty()) return 0;
+    std::size_t added = 0;
+    // Inbound: a lower seat whose link is gone. Anything else that greets here —
+    // a seat already linked, a higher seat that should be dialled instead — is
+    // closed, so one validator holds one link.
+    while (readable(listen_fd_, 0)) {
+        std::uint32_t proven = 0;
+        const int fd = accept_one(proven);
+        if (fd < 0) continue;
+        if (proven >= index_ || !peers_.count(proven) || tx_.has(proven)) { ::close(fd); continue; }
+        tx_.add_peer(fd, proven);
+        ++added;
+    }
+    // Outbound: a higher seat whose link is gone, tried at most once a second so
+    // a seat that is down costs a dial a second rather than every pump.
+    const auto now = Clock::now();
+    for (const auto& [idx, addr] : peers_) {
+        if (idx < index_ || tx_.has(idx)) continue;
+        auto& last = dialed_[idx];
+        if (now - last < std::chrono::seconds(1)) continue;
+        last = now;
+        const int fd = dial_once(addr, idx, kDialAttemptMs);
+        if (fd < 0) continue;
+        tx_.add_peer(fd, idx);
+        ++added;
+    }
+    return added;
 }
 
 }  // namespace lux::node

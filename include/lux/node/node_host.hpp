@@ -124,11 +124,26 @@ public:
 
     // Drain inbound frames from every peer: votes into the gate, everything else
     // to whatever handler was registered for its type. Returns votes delivered.
-    std::size_t pump() { return tx_->pump(); }
+    // Re-links any seat whose link closed first (Mesh::mend), so a validator
+    // that restarted rejoins wherever this node happens to be waiting.
+    std::size_t pump() {
+        mesh_.mend();
+        return tx_->pump();
+    }
 
     // Register a handler for a non-vote message the chain carries (transactions
     // today). One place decides what this node listens for.
     void on(std::uint8_t type, Sink h) { tx_->on(type, std::move(h)); }
+    void on(std::uint8_t type, SeatSink h) { tx_->on(type, std::move(h)); }
+
+    // Send one framed payload to one seat; false when no link to it is open.
+    bool send(std::uint32_t seat, std::uint8_t type, const std::vector<std::uint8_t>& payload) {
+        return tx_->send(seat, type, payload);
+    }
+
+    // A height this node took from its peers rather than deciding: mark it
+    // decided, so this node can never sign a sibling of it.
+    void finalized(std::uint64_t height) { node_->mark_finalized_through(height); }
 
     // Send one framed payload to every peer.
     void gossip(std::uint8_t type, const std::vector<std::uint8_t>& payload) {
