@@ -108,6 +108,12 @@ struct VM {
     virtual std::shared_ptr<Block> build() = 0;                               // Go BuildBlock
     virtual std::shared_ptr<Block> parse(std::span<const std::uint8_t>) = 0;  // Go ParseBlock
     virtual std::shared_ptr<Block> get(const Id&) const = 0;                  // Go GetBlock
+    // The accepted block at a height, or null when there is none. Go
+    // GetBlockIDAtHeight, then GetBlock.
+    virtual std::shared_ptr<Block> at(std::uint64_t height) const {
+        (void)height;
+        return nullptr;
+    }
     virtual void prefer(const Id&) = 0;                                       // Go SetPreference
 
     // The DURABLE last-accepted block, read on boot before this node signs

@@ -747,19 +747,43 @@ Does NOT yet, in the order it matters:
 - **Sampling.** `Node2Host::round` drives the wave from the committee this node
   can *reach* — a connectivity measure, not a poll of anyone's opinion. It is one
   expression, in one place, and photon sampling replaces exactly it.
-- **Reconnection.** The peer set is one-shot: no discovery, no backoff, no
-  re-dial after an eviction. An evicted peer is gone for the run.
+- **Discovery.** The peer set is the committee's, fixed at start. A link that
+  closes IS re-made: `Mesh::mend`, run on every pump, accepts a lower seat that
+  greets again and re-dials a missing higher seat once a second, so a validator
+  that restarts rejoins a committee that kept running.
+- **View change.** The proposer of height h is seat h mod n, and nothing moves
+  the height on without it. A seat that is down halts the chain at its next
+  height until it returns; catching up (below) is what lets it return.
 - **Persistence.** `noded` now runs many heights (3507 observed), but the
   frontier, the state and the blocks are all in memory: a restart is a new chain.
   `Party::mark_finalized_through` is called (via `Node2Host::accept`) when a
   height certifies, and `HostConfig::accepted` exists to re-seed it on boot —
   from a durable store that does not exist yet.
-- **The ZAP message set.** The link carries three types: votes (`0x11`),
-  transactions (`0x12`) and proposed blocks (`0x13`). Go's p2p wire has 26
+- **The ZAP message set.** The link carries five types: votes (`0x11`),
+  transactions (`0x12`), proposed blocks (`0x13`), and catch-up ask/give
+  (`0x14`/`0x15`). Go's p2p wire has 26
   (`Get`/`Put`/`PushQuery`/`PullQuery`/`Chits`, the bootstrap and state-sync
   families, the handshake). Note also that Go's p2p framing counts the type byte
   in its length and caps at 2 MiB, whereas the plugin-RPC framing this node uses
   excludes it and caps at 16 MiB — they are two different wires with one name.
+
+## The committee's pool, and a seat that fell behind
+
+Only the proposer builds, from its own chain's pool. A transaction a seat's
+chain ADMITS (its `eth_sendRawTransaction` answered with a result) is sent once
+to every peer on `0x12`; a peer hands it straight to its own chain and never
+sends it on — one hop over a full mesh reaches every seat. So one RPC endpoint
+in front of the whole committee works: any seat takes any write.
+
+A seat behind its committee asks for the next height it lacks (`0x14`, the
+height); every seat that has it gives the block back to that seat alone
+(`0x15`, the height and the bytes). The asker takes a block only when
+`(n-1)/3 + 1` seats — more than can be faulty — gave the same bytes, then
+its own chain parses and verifies it and the height is marked decided so the
+seat never signs a sibling. It asks at boot, after any height that times out,
+and after each block it takes, so a restarted seat walks up to the tip without
+a reset. A seat whose chain FORKED from its committee's is not repaired this
+way: nothing rolls an accepted block back.
 
 ## This file
 

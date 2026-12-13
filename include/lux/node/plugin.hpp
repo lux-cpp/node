@@ -138,6 +138,7 @@ public:
     std::shared_ptr<Block> build() override;
     std::shared_ptr<Block> parse(std::span<const std::uint8_t> bytes) override;
     std::shared_ptr<Block> get(const Id& id) const override;
+    std::shared_ptr<Block> at(std::uint64_t height) const override;
     void                   prefer(const Id& id) override;
 
     [[nodiscard]] Id            last_accepted() const override;

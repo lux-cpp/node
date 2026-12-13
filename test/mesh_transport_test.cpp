@@ -175,6 +175,33 @@ int main() {
         check(tx.peer_count() == 1, "[2c] and the peer keeps its place");
     }
 
+    // [2d] a seat-aware handler is told WHICH seat sent the frame, `send` reaches
+    // that seat alone, and an evicted seat is free again (Mesh::mend's signal).
+    {
+        delivered = 0;
+        std::uint32_t from = kNoSeat;
+        MeshVoteTransport tx(counting_sink);
+        tx.on(kSyncAskMsgType, [&](std::uint32_t seat, const std::vector<std::uint8_t>&) { from = seat; });
+        Link two, three;
+        tx.add_peer(two.ours, 2);
+        tx.add_peer(three.ours, 3);
+        check(tx.has(2) && tx.has(3) && !tx.has(4), "[2d] the transport knows which seats it holds");
+        std::vector<std::uint8_t> f = header(8, kSyncAskMsgType);
+        for (int i = 0; i < 8; ++i) f.push_back(0);
+        send_raw(three.theirs, f);
+        tx.pump();
+        check(from == 3, "[2d] a seat-aware handler is told the sender's seat");
+        check(tx.send(2, kSyncGiveMsgType, {1, 2, 3}), "[2d] send to a held seat succeeds");
+        std::uint8_t buf[64];
+        const ssize_t got2 = ::recv(two.theirs, buf, sizeof buf, 0);
+        const ssize_t got3 = ::recv(three.theirs, buf, sizeof buf, 0);
+        check(got2 > 0 && got3 < 0, "[2d] and reaches that seat alone");
+        check(!tx.send(4, kSyncGiveMsgType, {1}), "[2d] send to a seat not held is refused");
+        three.close_theirs();
+        tx.pump();
+        check(!tx.has(3) && tx.has(2), "[2d] a closed seat is evicted and free to re-link");
+    }
+
     // [3] a validator that votes and then hangs up still counts.
     {
         delivered = 0;

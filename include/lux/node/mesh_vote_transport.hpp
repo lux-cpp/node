@@ -76,6 +76,15 @@ inline constexpr std::uint8_t kTxMsgType = 0x12;
 // disagrees loudly (a different root, hence a different signed message) if its
 // execution differs.
 inline constexpr std::uint8_t kBlockMsgType = 0x13;
+// ZAP msg types for catching up — Go's GetAncestors / Ancestors, one height at a
+// time. A seat behind its committee ASKS for the next height it lacks (the
+// height, 8 bytes little-endian) and every seat that decided it GIVES the block
+// back to that seat alone (the height, then the block's bytes). The asker takes
+// a block only when more seats than can be faulty gave the same bytes.
+inline constexpr std::uint8_t kSyncAskMsgType  = 0x14;
+inline constexpr std::uint8_t kSyncGiveMsgType = 0x15;
+// A link whose seat was not proven — the tests' bare sockets.
+inline constexpr std::uint32_t kNoSeat = 0xffffffffu;
 
 // What one frame on this link may carry. A vote is 188 bytes; a transaction is
 // the large one, and this is the bound a hostile peer is held to. It is stated
@@ -106,6 +115,9 @@ using VoteSink = std::function<void(const lux::consensus::SignedVote&)>;
 // an unregistered type is dropped, so a peer cannot make this node do work by
 // naming a message it does not serve.
 using Sink = std::function<void(const std::vector<std::uint8_t>& payload)>;
+// The same, told which seat sent it — for a message answered to its sender, or
+// one whose senders are counted.
+using SeatSink = std::function<void(std::uint32_t seat, const std::vector<std::uint8_t>& payload)>;
 
 class MeshVoteTransport : public lux::consensus::VoteTransport {
 public:
@@ -122,12 +134,34 @@ public:
 
     // Register one connected peer stream socket. Called once per peer during mesh
     // setup, by the single setup thread — no locking needed.
-    void add_peer(int fd) { peers_.push_back(std::make_unique<Peer>(fd)); }
+    void add_peer(int fd, std::uint32_t seat = kNoSeat) {
+        peers_.push_back(std::make_unique<Peer>(fd, seat));
+    }
+    // Whether a link to `seat` is open now. An evicted seat is free again, which
+    // is how the mesh knows whom to re-link.
+    bool has(std::uint32_t seat) const noexcept {
+        for (const auto& p : peers_)
+            if (p->seat == seat) return true;
+        return false;
+    }
 
     // Register a handler for a non-vote msg type. Votes keep their own sink
     // because consensus owns them; everything else the chain carries arrives
     // here.
     void on(std::uint8_t type, Sink h) { sinks_[lux::zap::strip_flags(type)] = std::move(h); }
+    void on(std::uint8_t type, SeatSink h) { seat_sinks_[lux::zap::strip_flags(type)] = std::move(h); }
+    // Send one framed payload to one seat. False when no link to it is open.
+    bool send(std::uint32_t seat, std::uint8_t type, const std::vector<std::uint8_t>& payload) {
+        for (std::size_t i = 0; i < peers_.size(); ++i) {
+            Peer& p = *peers_[i];
+            if (p.seat != seat) continue;
+            if (lux::zap::write_frame_locked(p.fd, p.wmu, type, payload.data(), payload.size()))
+                return true;
+            drop(i);
+            return false;
+        }
+        return false;
+    }
 
     // Send one framed payload to every peer. No self-echo — a vote is echoed
     // because the gate must count the originator's own, whereas a transaction
@@ -177,6 +211,8 @@ public:
                     // if this node serves that type; drop it if not.
                     const auto h = sinks_.find(type);
                     if (h != sinks_.end()) h->second(f->payload);
+                    const auto k = seat_sinks_.find(type);
+                    if (k != seat_sinks_.end() && p.seat != kNoSeat) k->second(p.seat, f->payload);
                     continue;
                 }
                 if (auto vote = lux::consensus::zap::decode_vote(f->payload)) {
@@ -194,8 +230,9 @@ public:
 
 private:
     struct Peer {
-        explicit Peer(int f) : fd(f), rx(kMaxMeshFrame) {}
+        Peer(int f, std::uint32_t s) : fd(f), seat(s), rx(kMaxMeshFrame) {}
         int fd;
+        std::uint32_t seat;
         std::mutex wmu;  // serializes write_frame_locked on this fd (uncontended here)
         FrameReader rx;  // this peer's reassembly buffer, capped at one vote frame
     };
@@ -213,6 +250,7 @@ private:
 
     VoteSink sink_;
     std::map<std::uint8_t, Sink> sinks_;        // msg type → handler, for everything else
+    std::map<std::uint8_t, SeatSink> seat_sinks_;  // msg type → handler told the sender
     std::vector<std::unique_ptr<Peer>> peers_;  // unique_ptr: Peer holds a non-movable mutex
     std::size_t evicted_ = 0;
 };

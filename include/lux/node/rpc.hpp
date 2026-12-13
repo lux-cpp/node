@@ -86,6 +86,19 @@ public:
     // to them alongside the refusals.
     void refuse(std::string method, std::string why);
 
+    // Be told of every call to `method` a relayed chain ANSWERED — a result, not
+    // an error. A transaction one seat admits is what the others must hear of,
+    // and the chain's own answer is the only word on whether it was admitted.
+    // Called on the serving thread, so `fn` hands off and returns.
+    using Watch = std::function<void(const Json& call)>;
+    void watch(std::string method, Watch fn);
+
+    // Send one JSON-RPC body to a relayed chain directly, as a peer's
+    // transaction reaches this node's own pool. The chain's answer body, or
+    // empty when nothing answered. Watchers are not told: what arrives from a
+    // peer is not gossiped back.
+    std::string post(const std::string& alias, const std::string& body);
+
     // The network this node belongs to. Its aliases are the ONLY ones this
     // server answers for, and a path naming any other chain is refused before an
     // archive is consulted. Its canonical alias is also what `POST /` reaches,
@@ -122,6 +135,7 @@ private:
     std::string                                     archive_rpc_;
     std::map<std::string, std::pair<std::string, std::string>> relays_;  // alias → (addr, path)
     std::map<std::string, std::string>                         refused_; // method → why
+    std::map<std::string, Watch>                               watched_; // method → watcher
     Json                                            about_;
     std::mutex                                      mu_;
     std::thread                                     accepting_;

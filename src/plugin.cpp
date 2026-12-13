@@ -377,6 +377,18 @@ std::shared_ptr<Block> Chain::get(const Id& id) const {
                                     a.height, a.bytes);
 }
 
+std::shared_ptr<Block> Chain::at(std::uint64_t height) const {
+    // Go's GetBlockIDAtHeight: the id, then why not (0 when found).
+    lux::zap::Writer w;
+    w.write_u64(height);
+    const auto                payload = st_->call(kAtHeight, w, "block at height");
+    lux::zap::Reader          r(payload.data(), payload.size());
+    std::vector<std::uint8_t> id;
+    std::uint8_t              why = 0;
+    if (!r.read_bytes(id) || !r.read_u8(why) || why != 0 || id.size() != Id{}.size()) return nullptr;
+    return get(to_id(id));
+}
+
 void Chain::prefer(const Id& id) {
     lux::zap::Writer w;
     w.write_bytes(id.data(), id.size());

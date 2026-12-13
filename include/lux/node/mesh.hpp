@@ -31,6 +31,7 @@
 #include "lux/node/pq_handshake.hpp"
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -110,6 +111,15 @@ public:
     // connected (== the transport's peer_count()).
     std::size_t connect(const std::map<std::uint32_t, PeerAddr>& peers, int deadline_ms = 10000);
 
+    // Re-link the seats whose links have closed, without waiting. A validator
+    // that restarted comes back on the same address and dials, or waits to be
+    // dialled, under the same per-pair rule as `connect`; a mesh that only ever
+    // formed once would leave it outside a committee that is still running —
+    // the restarted seat finds no quorum and exits, every time. Accepts whatever
+    // inbound greeting is waiting, and dials a missing higher seat at most once
+    // a second. Returns the links added.
+    std::size_t mend();
+
     std::uint32_t index() const noexcept { return index_; }
     std::uint16_t port()  const noexcept { return bound_port_; }
 
@@ -129,6 +139,8 @@ private:
     MeshVoteTransport& tx_;
     const Link&        link_;
     int                listen_fd_  = -1;
+    std::map<std::uint32_t, PeerAddr> peers_;       // every other seat, from `connect`
+    std::map<std::uint32_t, std::chrono::steady_clock::time_point> dialed_;  // last re-dial
     std::uint16_t      bound_port_ = 0;
 };
 
