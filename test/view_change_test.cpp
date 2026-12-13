@@ -15,10 +15,16 @@
 //   [C] seats 3 and 4 down: three of five is not more than two thirds, so no
 //       height is decided — and none is accepted anywhere. Then seat 3 starts,
 //       re-links (Mesh::mend), and the four decide again on one chain.
+//   [D] seat 4 starts after the others decided six heights: it takes them from
+//       its peers (Sync) inside a round, then all five decide on one chain.
+//   [E] a seat is handed garbage and a block its chain refuses for height 1
+//       before anything else, and the pools are empty for two rounds: nothing is
+//       decided while empty, nothing bad is held, and height 1 is then decided.
 
 #include "lux/node/driver.hpp"
 #include "lux/node/engine.hpp"
 #include "lux/node/node_host.hpp"
+#include "lux/node/sync.hpp"
 #include "names.hpp"
 #include "bls_signature.hpp"
 
@@ -77,6 +83,7 @@ Id digest(const std::vector<std::uint8_t>& b) {
 }
 
 class FakeVM;
+std::atomic<bool> g_dry{false};
 
 class FakeBlock final : public Block {
 public:
@@ -95,6 +102,7 @@ public:
     std::int64_t                  time() const override { return time_; }
     std::uint32_t                 builder() const { return builder_; }
     bool                          verify() override;
+    static constexpr std::uint32_t kBad = 0xBADu;  // a builder the chain refuses
     void                          accept() override;
     void                          reject() override {}
 
@@ -125,6 +133,7 @@ public:
     Id          chain_id() const override { Id c{}; c.fill(0x2a); return c; }
     std::string alias() const override { return "fake"; }
     std::shared_ptr<Block> build() override {
+        if (g_dry.load()) return nullptr;  // an empty pool builds nothing
         auto b = std::make_shared<FakeBlock>(*this, encode(last_accepted_height() + 1,
                                                           last_accepted(), now_ns(), me_));
         known_[b->id()] = b;
@@ -160,7 +169,7 @@ private:
     std::map<Id, std::shared_ptr<FakeBlock>>        known_;
 };
 
-bool FakeBlock::verify() { return vm_.fits(*this); }
+bool FakeBlock::verify() { return builder_ != kBad && vm_.fits(*this); }
 void FakeBlock::accept() {
     vm_.take(std::static_pointer_cast<FakeBlock>(vm_.get(id_)));
 }
@@ -207,7 +216,9 @@ struct Seat {
     std::mutex                  guard;
     FakeVM*                     vm = nullptr;
     std::unique_ptr<Engine>     engine;
+    std::unique_ptr<Sync>       sync;
     std::unique_ptr<Driver>     driver;
+    std::atomic<std::uint64_t>  taken{0};  // heights taken from peers
     std::thread                 thread;
     std::map<std::uint64_t, std::uint64_t> rounds;  // height → round it was decided in, here
 };
@@ -228,10 +239,12 @@ std::unique_ptr<Seat> make_seat(std::uint32_t i, std::uint16_t port = 0) {
     s->vm          = vm.get();
     s->engine      = std::make_unique<Engine>(std::move(vm), *s->host, s->guard, Binding::Transport);
     Seat* raw      = s.get();
+    s->sync        = std::make_unique<Sync>(*s->engine, *s->host, kN,
+                                     [raw](std::uint64_t, std::size_t) { ++raw->taken; });
     s->driver      = std::make_unique<Driver>(*s->engine, *s->host, i, kN, kDeadline,
                                          Driver::Hooks{
-                                             .between = [raw] { raw->host->pump(); },
-                                             .ask     = nullptr,
+                                             .between = [raw] { raw->host->pump(); raw->sync->serve(); },
+                                             .ask     = [raw] { raw->sync->ask(); },
                                              .stop    = nullptr,
                                              .now     = nullptr,
                                          });
@@ -391,6 +404,86 @@ int main() {
         stop.store(true);
         join(four);
         check(done && same_chain(four, 3), "[C] with seat 3 back, four seats decide heights 1..3 on one chain");
+    }
+
+    // [D] seat 4 joins late and catches up
+    {
+        std::vector<std::unique_ptr<Seat>> own;
+        std::map<std::uint32_t, PeerAddr>  configured;
+        for (std::uint32_t i = 0; i < 4; ++i) {
+            own.push_back(make_seat(i));
+            configured[i] = PeerAddr{"127.0.0.1", own.back()->host->listen_bind()};
+        }
+        DownPeer d4;
+        configured[4] = PeerAddr{"127.0.0.1", d4.port};
+        std::vector<Seat*> seats;
+        for (auto& s : own) seats.push_back(s.get());
+        form(seats, configured);
+        std::atomic<bool> stop{false};
+        run(seats, 6, stop);
+        join(seats);
+        check(same_chain(seats, 6), "[D] four seats decide heights 1..6 without seat 4");
+
+        d4.release();
+        own.push_back(make_seat(4, d4.port));
+        Seat* s4 = own.back().get();
+        s4->host->listen_bind();
+        s4->host->connect_mesh(configured, 3000);
+        std::vector<Seat*> five = seats;
+        five.push_back(s4);
+        const auto t0 = std::chrono::steady_clock::now();
+        run(five, 8, stop);
+        // Seat 4 holds height 6 well inside one round: taken, not waited for.
+        std::uint64_t at_round = 0;
+        while (std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(kDeadline)) {
+            at_round = s4->engine->height();
+            if (at_round >= 6) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        join(five);
+        std::printf("  [D] seat 4 at height %llu within one round; took %llu heights from peers\n",
+                    (unsigned long long)at_round, (unsigned long long)s4->taken.load());
+        check(at_round >= 6 && s4->taken.load() >= 6, "[D] seat 4 took heights 1..6 from its peers inside a round");
+        check(same_chain(five, 8), "[D] five seats then hold one chain through height 8");
+    }
+
+    // [E] garbage, a refused block, and empty pools
+    {
+        std::vector<std::unique_ptr<Seat>> own;
+        std::map<std::uint32_t, PeerAddr>  configured;
+        for (std::uint32_t i = 0; i < kN; ++i) {
+            own.push_back(make_seat(i));
+            configured[i] = PeerAddr{"127.0.0.1", own.back()->host->listen_bind()};
+        }
+        std::vector<Seat*> seats;
+        for (auto& s : own) seats.push_back(s.get());
+        form(seats, configured);
+        const Id g = seats[0]->vm->last_accepted();
+        for (auto* s : seats) {
+            s->driver->offer({1, 2, 3});
+            s->driver->offer(FakeVM::encode(1, g, now_ns(), FakeBlock::kBad));
+            s->driver->offer(FakeVM::encode(1, Id{}, now_ns(), 0));  // not a child of the tip
+        }
+        g_dry.store(true);
+        std::atomic<bool> stop{false};
+        run(seats, 2, stop);
+        std::this_thread::sleep_for(std::chrono::milliseconds(kDeadline * 2));
+        bool none = true;
+        for (auto* s : seats) none &= s->engine->height() == 0;
+        check(none, "[E] empty pools decide nothing, and nothing bad is accepted");
+        g_dry.store(false);
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+        bool done = false;
+        while (!done && std::chrono::steady_clock::now() < until) {
+            done = true;
+            for (auto* s : seats) done &= s->engine->height() >= 2;
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        stop.store(true);
+        join(seats);
+        bool clean = done && same_chain(seats, 2);
+        for (std::uint64_t h = 1; clean && h <= 2; ++h) clean &= seats[0]->vm->chain()[h]->builder() != FakeBlock::kBad;
+        check(clean, "[E] then heights 1..2 are decided on one chain, from good blocks only");
     }
 
     std::printf("---------------------------------------------------------------------------\n");

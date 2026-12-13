@@ -18,17 +18,39 @@
 //
 // ONE BLOCK PER HEIGHT, HELD. Rounds change who BUILDS, never what a seat votes
 // for. A seat holds the first block for h it sees — one it built, or one a peer
-// sent — and offers that same block again once in every later round, so a block
-// that reached only some seats reaches the rest. A seat that holds a block never
-// builds another. The consensus Party refuses to sign two blocks at one height
-// (proofs/no_double_finalize.tex); holding is what keeps honest seats converging
-// on one block rather than spreading their votes over several.
+// sent that is a child of its tip — and offers that same block again once in
+// every later round, so a block that reached only some seats reaches the rest.
+// Any seat may re-offer, so the sender of a block says nothing about it; the
+// block's place on the chain and the chain's own verify do. A block the chain
+// refuses is let go and never held again at that height. A seat that holds a
+// block never builds another. The consensus Party refuses to sign two blocks at
+// one height (proofs/no_double_finalize.tex); holding is what keeps honest
+// seats converging on one block rather than spreading their votes over several.
+//
+// BEHIND. A block for a later height means this seat is behind: it is kept (a
+// few heights, a few blocks) and the seat asks its peers for what it lacks. A
+// seat holding nothing asks twice a second anyway, since a committee that is
+// ahead and idle sends it nothing. While a vote is open the driver's `between`
+// still runs (Engine::idle), so a seat in a vote still answers peers that are
+// catching up, and still takes a height its committee has already decided.
 //
 // WHAT ROUNDS DO NOT BUY. A Quasar certificate needs more than two thirds of the
 // stake: four of five seats. Two seats down is a chain that stops, safely, until
 // one returns; no round count changes that, and none should. And two blocks for
 // one height, each held by enough seats that neither reaches four votes, stay
-// split: a one-phase vote has no unlock. That takes two seats building at one
+// split: a one-phase vote has no unlock.
+//
+// THE CLOCK. Rounds are read against the parent's timestamp, so a chain that
+// stamps blocks in whole seconds starts every round up to a second late, on
+// every seat alike. A seat whose clock runs ahead of the parent's builder reads
+// a later round; the edge absorbs differences under a quarter deadline. That
+// the chain refuses a child stamped before its parent, or far in the future, is
+// the chain's rule and is assumed here.
+//
+// A RESTART. The Party's record of what it signed at a height lives in memory.
+// A seat that restarts mid-height may sign again at that height; one such seat
+// is within the faults a certificate tolerates, two restarting at once in one
+// height are not. That takes two seats building at one
 // height, which the held-block rule and the round edge keep to a proposer that
 // was alive in round r and unheard by the proposer of round r+1. A dead
 // proposer never causes it.
@@ -50,7 +72,8 @@ namespace lux::node {
 class Driver {
 public:
     struct Hooks {
-        std::function<void()> between;  // while waiting: pump, move the pools, catch up
+        // While waiting, and while a vote is open: pump, move the pools, catch up.
+        std::function<void()> between;
         std::function<void()> ask;      // ask peers for the next height
         std::function<bool()> stop;     // end the height early
         // Unix nanoseconds now. Injected so a test can run rounds faster than a
@@ -85,6 +108,7 @@ public:
 
 private:
     void absorb(std::uint64_t h);
+    void let_go();
 
     Engine&       engine_;
     Node2Host&    host_;
@@ -95,6 +119,9 @@ private:
     Hooks         hooks_;
 
     std::vector<std::vector<std::uint8_t>> offered_;
+    std::vector<std::vector<std::uint8_t>> later_;     // blocks for heights after this one
+    std::vector<std::vector<std::uint8_t>> refused_;   // blocks the chain refused at held_h_
+    std::chrono::steady_clock::time_point  asked_at_{};       // the last time this node asked, holding nothing
     std::vector<std::uint8_t>              held_;      // the block this node holds for held_h_
     std::uint64_t                          held_h_ = 0;
     bool                                   built_  = false;   // held_ is this node's own

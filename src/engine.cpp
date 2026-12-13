@@ -52,8 +52,11 @@ lux::consensus::VotePosition Engine::position(const Block& b) const {
 }
 
 std::optional<Decided> Engine::settle(const std::shared_ptr<Block>& blk, int deadline_ms,
-                                      const std::function<void()>& after_submit) {
-    if (!blk) return std::nullopt;
+                                      const std::function<void()>& after_submit, bool* refused) {
+    if (!blk) {
+        if (refused) *refused = true;
+        return std::nullopt;
+    }
 
     // THE GATE. Every signed message this node produces passes through here —
     // proposed, followed or decided — so the refusal to act as a caught-up
@@ -65,7 +68,10 @@ std::optional<Decided> Engine::settle(const std::shared_ptr<Block>& blk, int dea
     // is where a peer's claimed root, having disagreed with ours, stops. It is
     // a DROP, not a rejection: the block never reached consensus, so it is
     // holding nothing that reject() would give back, and Go drops it here too.
-    if (!blk->verify()) return std::nullopt;
+    if (!blk->verify()) {
+        if (refused) *refused = true;
+        return std::nullopt;
+    }
 
     const auto pos = position(*blk);
     host_.submit(pos);
@@ -97,6 +103,17 @@ std::optional<Decided> Engine::settle(const std::shared_ptr<Block>& blk, int dea
     while (!host_.isFinal(pos.block_id)) {
         host_.round(pos.block_id);  // β-confirmation rounds → sign + broadcast once decided
         host_.pump();               // drain peers' votes into the gate
+        if (idle_) {
+            idle_();
+            // The tip moved past this block's height: the committee decided the
+            // height and this node took it. If it took THIS block, the block is
+            // accepted and rejecting it would undo that; otherwise it lost.
+            if (vm_->last_accepted_height() >= blk->height()) {
+                if (const auto took = at(blk->height()); took && took->id() == blk->id())
+                    return std::nullopt;
+                return abandon();
+            }
+        }
         if (std::chrono::steady_clock::now() >= deadline) return abandon();
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
@@ -149,7 +166,8 @@ std::optional<Decided> Engine::advance(int deadline_ms) {
     return propose([](std::span<const std::uint8_t>) {}, deadline_ms);
 }
 
-std::optional<Decided> Engine::follow(std::span<const std::uint8_t> bytes, int deadline_ms) {
+std::optional<Decided> Engine::follow(std::span<const std::uint8_t> bytes, int deadline_ms,
+                                      bool* refused) {
     // Parsing IS executing, so it is a call into the VM and takes the lock.
     // Deciding, below it, does not. And for the same reason as propose(), the
     // gate is asked before the execution rather than after it.
@@ -167,7 +185,7 @@ std::optional<Decided> Engine::follow(std::span<const std::uint8_t> bytes, int d
             blk = nullptr;
         }
     }
-    return settle(blk, deadline_ms, nullptr);
+    return settle(blk, deadline_ms, nullptr, refused);
 }
 
 bool Engine::adopt(std::span<const std::uint8_t> bytes) {
@@ -191,11 +209,11 @@ bool Engine::adopt(std::span<const std::uint8_t> bytes) {
     return true;
 }
 
-std::optional<std::uint64_t> Engine::peek(std::span<const std::uint8_t> bytes) {
+std::optional<Engine::Peek> Engine::peek(std::span<const std::uint8_t> bytes) {
     const std::lock_guard<std::mutex> lock(guard_);
     try {
         const auto blk = vm_->parse(bytes);
-        if (blk) return blk->height();
+        if (blk) return Peek{blk->height(), blk->parent() == vm_->last_accepted()};
     } catch (const std::exception&) {
     }
     return std::nullopt;

@@ -35,6 +35,7 @@
 #include "lux/consensus/threshold.hpp"
 #include "lux/node/committee.hpp"
 #include "lux/node/driver.hpp"
+#include "lux/node/sync.hpp"
 #include "lux/node/engine.hpp"
 #include "lux/node/kms.hpp"
 #include "lux/node/network.hpp"
@@ -485,6 +486,25 @@ int run(std::span<const Spec> specs, int argc, char** argv) {
             {"public", public_api}
         })}
     });
+    // ── the pool is the committee's, not one seat's ─────────────────────────
+    //
+    // Only the proposer of a height builds, and it builds from ITS chain's pool.
+    // A transaction a client handed to any other seat must therefore travel: the
+    // seat whose chain admitted it sends it to every peer, and a peer hands what
+    // it hears straight to its own chain. One hop over a full mesh reaches every
+    // seat, so nothing heard is sent on. Both directions cross threads — the RPC
+    // admits on its own, the pump delivers inside consensus — so each side only
+    // queues, and the driver moves the queues between rounds. The watch is set
+    // before the RPC starts: its threads read the watch list unlocked.
+    std::vector<std::string> admitted, heard;
+    std::mutex               pool_mu;
+    const std::string        own = net.served.empty() ? std::string() : net.served.front();
+    rpc.watch("eth_sendRawTransaction", [&](const Rpc::Json& call) {
+        const auto& p = call.contains("params") ? call["params"] : Rpc::Json();
+        if (!p.is_array() || p.empty() || !p[0].is_string()) return;
+        const std::lock_guard<std::mutex> lock(pool_mu);
+        admitted.push_back(p[0].get<std::string>());
+    });
     rpc.start();
     std::printf("node %ld: mode light node (frontier resident)\n", index);
     if (!archive_rpc.empty()) {
@@ -509,24 +529,6 @@ int run(std::span<const Spec> specs, int argc, char** argv) {
         inbox.push_back(raw);
     });
 
-    // ── the pool is the committee's, not one seat's ─────────────────────────
-    //
-    // Only the proposer of a height builds, and it builds from ITS chain's pool.
-    // A transaction a client handed to any other seat must therefore travel: the
-    // seat whose chain admitted it sends it to every peer, and a peer hands what
-    // it hears straight to its own chain. One hop over a full mesh reaches every
-    // seat, so nothing heard is sent on. Both directions cross threads — the RPC
-    // admits on its own, the pump delivers inside consensus — so each side only
-    // queues, and the driver moves the queues between rounds.
-    std::vector<std::string> admitted, heard;
-    std::mutex               pool_mu;
-    const std::string        own = net.served.empty() ? std::string() : net.served.front();
-    rpc.watch("eth_sendRawTransaction", [&](const Rpc::Json& call) {
-        const auto& p = call.contains("params") ? call["params"] : Rpc::Json();
-        if (!p.is_array() || p.empty() || !p[0].is_string()) return;
-        const std::lock_guard<std::mutex> lock(pool_mu);
-        admitted.push_back(p[0].get<std::string>());
-    });
     host.on(kTxMsgType, [&](const std::vector<std::uint8_t>& raw) {
         // A peer's transaction is a 0x-prefixed hex string and nothing else; the
         // chain decides whether it is a transaction.
@@ -536,12 +538,19 @@ int run(std::span<const Spec> specs, int argc, char** argv) {
         const std::lock_guard<std::mutex> lock(pool_mu);
         heard.emplace_back(raw.begin(), raw.end());
     });
+    // Each heard transaction is a call into the chain, so a pass hands it at
+    // most kPerPass and leaves the rest for the next: votes are not kept waiting
+    // behind a burst.
+    constexpr std::size_t kPerPass = 64;
     auto share = [&] {
         std::vector<std::string> out, in;
         {
             const std::lock_guard<std::mutex> lock(pool_mu);
             out.swap(admitted);
-            in.swap(heard);
+            const std::size_t k = std::min(heard.size(), kPerPass);
+            in.assign(std::make_move_iterator(heard.begin()),
+                      std::make_move_iterator(heard.begin() + std::ptrdiff_t(k)));
+            heard.erase(heard.begin(), heard.begin() + std::ptrdiff_t(k));
         }
         for (const auto& t : out)
             if (t.size() <= kMaxMeshFrame)
@@ -580,67 +589,12 @@ int run(std::span<const Spec> specs, int argc, char** argv) {
     // verify is what refuses a block that does not execute.
     Engine engine(std::move(chainp), host, rpc.guard(), Binding::Transport, set_root);
 
-    // ── catching up ─────────────────────────────────────────────────────────
-    //
-    // A seat that was down, or slow, finds its committee heights ahead: the
-    // blocks it waits for never come, because they were proposed while it was
-    // away. It asks for the next height it lacks, every seat that decided that
-    // height gives the block back, and it takes the block once more seats than
-    // can be faulty gave the same bytes — at least one of them honest, so the
-    // block is the one the committee decided. Its own chain still verifies it.
-    // Requests and answers only queue on the pump; the driver acts on them
-    // between rounds, never inside one.
-    const std::size_t        faulty = (std::size_t(n) - 1) / 3;
-    std::vector<std::pair<std::uint32_t, std::uint64_t>>              asked;
-    std::vector<std::pair<std::uint32_t, std::vector<std::uint8_t>>>  given;
-    std::map<std::vector<std::uint8_t>, std::set<std::uint32_t>>      offers;  // for height()+1
-    auto u64 = [](std::uint64_t v) {
-        std::vector<std::uint8_t> b(8);
-        for (int i = 0; i < 8; ++i) b[std::size_t(i)] = std::uint8_t(v >> (8 * i));
-        return b;
-    };
-    auto read_u64 = [](const std::vector<std::uint8_t>& b) {
-        std::uint64_t v = 0;
-        for (int i = 7; i >= 0; --i) v = (v << 8) | b[std::size_t(i)];
-        return v;
-    };
-    host.on(kSyncAskMsgType, [&](std::uint32_t seat, const std::vector<std::uint8_t>& p) {
-        if (p.size() == 8 && asked.size() < 64) asked.emplace_back(seat, read_u64(p));
+    // ── catching up (sync.hpp) ──────────────────────────────────────────────
+    Sync sync(engine, host, std::uint32_t(n), [&](std::uint64_t h, std::size_t seats) {
+        std::printf("node %ld: block %llu taken from %zu peers (catching up)\n", index,
+                    static_cast<unsigned long long>(h), seats);
+        std::fflush(stdout);
     });
-    host.on(kSyncGiveMsgType, [&](std::uint32_t seat, const std::vector<std::uint8_t>& p) {
-        if (p.size() > 8 && read_u64(p) == engine.height() + 1 && given.size() < 64)
-            given.emplace_back(seat, std::vector<std::uint8_t>(p.begin() + 8, p.end()));
-    });
-    auto ask = [&] {
-        offers.clear();
-        host.gossip(kSyncAskMsgType, u64(engine.height() + 1));
-    };
-    auto catch_up = [&] {
-        std::vector<std::pair<std::uint32_t, std::uint64_t>>             a;
-        std::vector<std::pair<std::uint32_t, std::vector<std::uint8_t>>> g;
-        a.swap(asked);
-        g.swap(given);
-        for (const auto& [seat, h] : a) {
-            if (h == 0 || h > engine.height()) continue;
-            const auto blk = engine.at(h);
-            if (!blk) continue;
-            auto out = u64(h);
-            const auto b = blk->bytes();
-            out.insert(out.end(), b.begin(), b.end());
-            if (out.size() <= kMaxMeshFrame) (void)host.send(seat, kSyncGiveMsgType, out);
-        }
-        for (auto& [seat, bytes] : g) {
-            auto& seats = offers[bytes];
-            seats.insert(seat);
-            if (seats.size() <= faulty) continue;
-            if (!engine.adopt(bytes)) { offers.erase(bytes); continue; }
-            std::printf("node %ld: block %llu taken from %zu peers (catching up)\n", index,
-                        static_cast<unsigned long long>(engine.height()), seats.size());
-            std::fflush(stdout);
-            ask();  // the next one, if the committee is further still
-            break;  // what else was given named the height just taken
-        }
-    };
 
     // ── a tip nobody here decided ───────────────────────────────────────────
     //
@@ -681,7 +635,7 @@ int run(std::span<const Spec> specs, int argc, char** argv) {
                           [&] {
                               host.pump();
                               share();
-                              catch_up();
+                              sync.serve();
                               std::vector<std::vector<std::uint8_t>> in;
                               {
                                   const std::lock_guard<std::mutex> lock(inbox_mu);
@@ -689,13 +643,13 @@ int run(std::span<const Spec> specs, int argc, char** argv) {
                               }
                               for (auto& b : in) driver_offer(std::move(b));
                           },
-                      .ask  = [&] { ask(); },
+                      .ask  = [&] { sync.ask(); },
                       .stop = [&] { return g_stop.load(); },
                       .now  = nullptr,
                   });
     driver_offer = [&](std::vector<std::uint8_t> b) { driver.offer(std::move(b)); };
 
-    ask();  // a seat that restarted may already be behind
+    sync.ask();  // a seat that restarted may already be behind
     int rc = 0;
     // A bounded run (--blocks) gives each height a full rotation of rounds and
     // one more; past that the height is not going to certify.
@@ -716,7 +670,7 @@ int run(std::span<const Spec> specs, int argc, char** argv) {
             continue;
         }
         ++produced;
-        if (!o.decided) continue;  // taken from peers; catch_up said so
+        if (!o.decided) continue;  // taken from peers; Sync said so
         std::printf("node %ld: block %llu %s %s  voters %zu  stake %llu  round %llu\n",
                     index,
                     static_cast<unsigned long long>(o.decided->block->height()),

@@ -110,7 +110,11 @@ public:
     // A block that arrived from a peer: parse it (which EXECUTES it and derives
     // this node's own root) and decide it. Same loop, different source of the
     // block — which is the only difference between proposing and following.
-    std::optional<Decided> follow(std::span<const std::uint8_t> block_bytes, int deadline_ms);
+    // `refused`, when given, is set when the chain refused the block itself —
+    // it does not parse, or its own verify rejects it — as distinct from a
+    // block that was voted on and did not certify in time.
+    std::optional<Decided> follow(std::span<const std::uint8_t> block_bytes, int deadline_ms,
+                                  bool* refused = nullptr);
 
     // Decide a block this caller already has. `advance` is build-then-decide and
     // `follow` is parse-then-decide; a proposer that must PUBLISH the block
@@ -126,8 +130,20 @@ public:
     // the next height and its chain verifies it.
     bool adopt(std::span<const std::uint8_t> block_bytes);
 
-    // The height a block's bytes name, if this node's chain can read them.
-    std::optional<std::uint64_t> peek(std::span<const std::uint8_t> block_bytes);
+    // The height a block's bytes name, if this node's chain can read them, and
+    // whether the block is a child of this node's tip.
+    struct Peek {
+        std::uint64_t height = 0;
+        bool          child  = false;
+    };
+    std::optional<Peek> peek(std::span<const std::uint8_t> block_bytes);
+
+    // Run while a vote is open, every pass of the wait. A vote takes up to a
+    // deadline, and a node that only pumped votes for that long would answer no
+    // peer that is catching up and take no block its committee already decided.
+    // If what runs here moves the tip past the block being voted on, the vote
+    // ends: the height is decided.
+    void idle(std::function<void()> fn) { idle_ = std::move(fn); }
 
     // The accepted block at `height`, for a peer that is catching up.
     std::shared_ptr<Block> at(std::uint64_t height);
@@ -169,13 +185,15 @@ private:
     // so a block it gives up on is a block that will never be accepted, and its
     // transactions belong back in the pool rather than in a block nobody has.
     std::optional<Decided> settle(const std::shared_ptr<Block>&, int deadline_ms,
-                                  const std::function<void()>& after_submit);
+                                  const std::function<void()>& after_submit,
+                                  bool* refused = nullptr);
 
     std::unique_ptr<VM> vm_;
     Node2Host&          host_;
     std::mutex&         guard_;
     Binding             binding_;
     Id                  set_root_;
+    std::function<void()> idle_;
 };
 
 }  // namespace lux::node
