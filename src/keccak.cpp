@@ -114,6 +114,12 @@ void Sponge::squeeze(std::span<std::uint8_t> out) noexcept {
     }
 }
 
+void sha3_256(std::span<const std::uint8_t> data, std::span<std::uint8_t, 32> out) noexcept {
+    Sponge sp(0x06, 136);
+    sp.absorb(data);
+    sp.squeeze(out);
+}
+
 void shake256(std::span<const std::uint8_t> data, std::span<std::uint8_t> out) noexcept {
     Sponge sp(0x1F);
     sp.absorb(data);
