@@ -321,6 +321,21 @@ endif()
 find_package(crypto CONFIG REQUIRED)
 find_package(nlohmann_json CONFIG REQUIRED)
 target_link_libraries(node PUBLIC evm-state evm lux::crypto-secp256k1 lux::crypto-sha256 nlohmann_json::nlohmann_json)
+
+# Optional zstd for Tag::CompressedZstd (1) p2p frame decompression.
+find_path(ZSTD_INCLUDE_DIR zstd.h
+  HINTS /opt/homebrew/opt/zstd/include /opt/homebrew/include /usr/local/include /usr/include)
+find_library(ZSTD_LIBRARY NAMES zstd libzstd
+  HINTS /opt/homebrew/opt/zstd/lib /opt/homebrew/lib /usr/local/lib /usr/lib)
+if(ZSTD_INCLUDE_DIR AND ZSTD_LIBRARY)
+  message(STATUS "node: zstd        = ${ZSTD_LIBRARY}")
+  target_compile_definitions(node PUBLIC LUX_NODE_HAS_ZSTD=1)
+  target_include_directories(node PUBLIC "${ZSTD_INCLUDE_DIR}")
+  target_link_libraries(node PUBLIC "${ZSTD_LIBRARY}")
+else()
+  message(STATUS "node: zstd        = not found (CompressedZstd frames disabled)")
+endif()
+
 target_compile_options(node PRIVATE -Wall -Wextra -Wpedantic)
 
 # ── luxd — this node on a local Lux chain

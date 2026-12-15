@@ -12,6 +12,10 @@
 
 #include <openssl/sha.h>
 
+#ifdef LUX_NODE_HAS_ZSTD
+#include <zstd.h>
+#endif
+
 #include <cstring>
 #include <ctime>
 
@@ -88,6 +92,9 @@ void Peer::secure(std::chrono::milliseconds deadline) {
                             : std::chrono::duration_cast<std::chrono::milliseconds>(until - now);
     };
 
+    const auto channel =
+        conn_.export_keying_material(pq::kTLSExporterLabel, pq::kTLSExporterSize);
+
     const auto outcome = pq::run_initiator(
         id_->mldsa(),
         [&](std::span<const std::uint8_t> body) { conn_.write_all(pq::frame(body)); },
@@ -105,7 +112,9 @@ void Peer::secure(std::chrono::milliseconds deadline) {
             std::vector<std::uint8_t> body(pq::body_size(header));
             conn_.read_exact(body, left());
             return body;
-        });
+        },
+        /*chain_id=*/{},
+        channel);
 
     if (!outcome.ok) throw std::runtime_error("peer: PQ handshake refused: " + outcome.error);
 
@@ -298,8 +307,55 @@ void Peer::track(const Ballot& ballot, const Frontier& initial) {
     frontier_ = initial;
 }
 
+std::vector<std::uint8_t> unwrap_zstd_frame(std::span<const std::uint8_t> body) {
+#ifdef LUX_NODE_HAS_ZSTD
+    peer_wire::Reader r(body);
+    if (r.tag() != Tag::CompressedZstd)
+        throw std::runtime_error("peer: expected Tag::CompressedZstd");
+    const auto packed = r.bytes();
+
+    constexpr std::size_t kMaxInner = std::size_t(peer_wire::kMessageMax) + 1;
+    ZSTD_DStream* dstream = ZSTD_createDStream();
+    if (!dstream) throw std::runtime_error("peer: ZSTD_createDStream failed");
+    struct Guard {
+        ZSTD_DStream* p;
+        ~Guard() { ZSTD_freeDStream(p); }
+    } guard{dstream};
+
+    const std::size_t init_rc = ZSTD_initDStream(dstream);
+    if (ZSTD_isError(init_rc))
+        throw std::runtime_error(std::string("peer: ZSTD_initDStream: ") + ZSTD_getErrorName(init_rc));
+
+    ZSTD_inBuffer in{packed.data(), packed.size(), 0};
+    std::vector<std::uint8_t> out;
+    std::array<std::uint8_t, 16384> chunk{};
+    std::size_t ret = 0;
+    while (in.pos < in.size) {
+        ZSTD_outBuffer ob{chunk.data(), chunk.size(), 0};
+        ret = ZSTD_decompressStream(dstream, &ob, &in);
+        if (ZSTD_isError(ret))
+            throw std::runtime_error(std::string("peer: ZSTD_decompressStream: ") + ZSTD_getErrorName(ret));
+        if (out.size() + ob.pos > kMaxInner)
+            throw peer_wire::Oversize{};
+        out.insert(out.end(), chunk.data(), chunk.data() + ob.pos);
+        if (ret == 0) break;
+    }
+    if (ret != 0) throw std::runtime_error("peer: truncated zstd frame");
+    if (out.empty()) throw std::runtime_error("peer: empty zstd frame");
+    if (out[0] == std::uint8_t(Tag::CompressedZstd))
+        throw std::runtime_error("peer: nested CompressedZstd frame refused");
+    return out;
+#else
+    (void)body;
+    throw std::runtime_error("peer: zstd support not compiled in");
+#endif
+}
+
 void Peer::read_frame_dispatch(std::chrono::milliseconds deadline) {
-    const auto body = read_frame_body(conn_, deadline);
+    auto body = read_frame_body(conn_, deadline);
+    if (!body.empty() && body[0] == std::uint8_t(Tag::CompressedZstd)) {
+        body = unwrap_zstd_frame(body);
+    }
     peer_wire::Reader r(body);
     const auto tag = r.tag();
     switch (tag) {

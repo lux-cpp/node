@@ -70,13 +70,18 @@ inline constexpr std::size_t kMLKEM768SharedSecretSize = 32;
 
 // THE ROLE IS PART OF THE SIGNED MESSAGE, and that is the whole of the replay
 // argument: without it a responder's signature is a well-formed initiator's
-// signature over the same bytes. The version is in there for the same reason,
-// one protocol version ahead.
-inline constexpr std::string_view kContextInitiator   = "NODE_PQ_HANDSHAKE_V1/initiator";
-inline constexpr std::string_view kContextResponder   = "NODE_PQ_HANDSHAKE_V1/responder";
+// signature over the same bytes. V2 adds the 3rd FINISH frame and binds every
+// signature to the 32-byte RFC 5705 TLS 1.3 exporter.
+inline constexpr std::string_view kContextV1Initiator = "NODE_PQ_HANDSHAKE_V1/initiator";
+inline constexpr std::string_view kContextV1Responder = "NODE_PQ_HANDSHAKE_V1/responder";
 inline constexpr std::string_view kContextV2Initiator = "NODE_PQ_HANDSHAKE_V2/initiator";
 inline constexpr std::string_view kContextV2Responder = "NODE_PQ_HANDSHAKE_V2/responder";
 inline constexpr std::string_view kContextV2Finish    = "NODE_PQ_HANDSHAKE_V2/finish";
+inline constexpr std::string_view kContextInitiator   = kContextV2Initiator;
+inline constexpr std::string_view kContextResponder   = kContextV2Responder;
+inline constexpr std::string_view kContextFinish      = kContextV2Finish;
+inline constexpr std::string_view kTLSExporterLabel   = "EXPERIMENTAL lux pq handshake v2";
+inline constexpr std::size_t      kTLSExporterSize    = 32;
 
 // This validator's post-quantum identity: an ML-DSA-65 keypair, persisted
 // (mode 0600) exactly like `staking::Identity`'s BLS key — regenerating it
@@ -130,6 +135,11 @@ inline constexpr std::uint32_t kFrameMax = 16u * 1024u;
 // order below is the part of this protocol that no two-C++-ends test can
 // check: both sides would agree on the same wrong bytes. Each is a value a
 // known-answer test pins against the Go implementation directly.
+
+// Go's `HandshakeConfig.channelBound`: `msg || u32BE(channel.size()) || channel`.
+// Always appends the 4-byte length prefix even when `channel` is empty.
+[[nodiscard]] std::vector<std::uint8_t> channel_bound(std::span<const std::uint8_t> msg,
+                                                      std::span<const std::uint8_t> channel = {});
 
 // `bindAEADTranscript`: the two wire messages, then profile, chain id and
 // both identity keys again. The repetition is Go's and is deliberate — a
@@ -201,7 +211,7 @@ struct Outcome {
     // vector, because the key schedule's only unpublished input is this. It is
     // session material and belongs nowhere but a test and the link itself.
     std::array<std::uint8_t, 32>  shared_secret{};
-    std::uint8_t                  negotiated_version = kProtocolVersionV1;
+    std::uint8_t                  negotiated_version = kProtocolVersionV2;
 };
 
 // Explicit LP-10602 v1/v2 handshake options supporting ChainID domain binding,
@@ -223,33 +233,20 @@ Outcome run_responder_with(const Identity& id,
                            const std::function<std::vector<std::uint8_t>()>& read_frame,
                            const HandshakeOptions& opts);
 
-// Runs the FULL initiator side over an already-open, already-TLS-upgraded
-// byte stream: builds and signs INIT, writes it framed, reads and verifies
-// framed RESP, decapsulates, derives the transcript and AEAD key, and
-// checks the responder's NodeID<->key binding. `write_frame`/`read_frame`
-// are injected so this stays transport-agnostic (bound to
-// `peer_tls::Connection` at the one call site in peer.cpp) and directly
-// unit-testable against canned bytes.
-//
-// `chain_id` matches what luxd's own `peer.HandshakeConfig` sends — the
-// primary-network peer handshake leaves it at the zero value, not the
-// chain this validator will vote on, so the default is correct for that
-// link and callers should not pass a chain id "to be safe".
+// Runs the canonical V2 (0x02) initiator handshake (3-frame INIT -> RESP ->
+// FINISH, channel-bound, strictly refusing V1 downgrade).
 Outcome run_initiator(const Identity& id,
                       const std::function<void(std::span<const std::uint8_t>)>& write_frame,
                       const std::function<std::vector<std::uint8_t>()>& read_frame,
-                      const std::array<std::uint8_t, 32>& chain_id = {});
+                      const std::array<std::uint8_t, 32>& chain_id = {},
+                      std::span<const std::uint8_t> channel        = {});
 
-// The other half, and the reason there is one: a mesh both dials and accepts,
-// so a node that could only initiate could only ever talk to something else.
-// Reads INIT, refuses it on the same axes in the same order, encapsulates
-// against the initiator's KEM key, signs its own fields under the RESPONDER
-// context, writes RESP, and derives the same session key from the same
-// binding. Symmetric with `run_initiator` by construction: both call the same
-// three key-schedule functions on the same two byte strings.
+// Runs the canonical V2 (0x02) responder handshake (3-frame INIT -> RESP ->
+// FINISH, channel-bound, strictly refusing V1 downgrade).
 Outcome run_responder(const Identity& id,
                       const std::function<void(std::span<const std::uint8_t>)>& write_frame,
                       const std::function<std::vector<std::uint8_t>()>& read_frame,
-                      const std::array<std::uint8_t, 32>& chain_id = {});
+                      const std::array<std::uint8_t, 32>& chain_id = {},
+                      std::span<const std::uint8_t> channel        = {});
 
 }  // namespace lux::node::pq

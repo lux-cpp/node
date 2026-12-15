@@ -208,6 +208,8 @@ int main(int argc, char** argv) {
 
     const auto init_frame = unhex(j["init_frame"].get<std::string>());
     const auto resp_frame = unhex(j["resp_frame"].get<std::string>());
+    const auto finish_sig = unhex(j["finish_sig"].get<std::string>());
+    const auto channel    = unhex(j["channel"].get<std::string>());
     const auto secret_raw = unhex(j["shared_secret"].get<std::string>());
     const auto chain_raw  = unhex(j["chain"].get<std::string>());
 
@@ -219,14 +221,17 @@ int main(int argc, char** argv) {
     const Message init = parse(init_frame);
     const Message resp = parse(resp_frame);
 
-    check(init.version == pq::kProtocolVersionV1 && resp.version == pq::kProtocolVersionV1,
-          "both messages are version 1");
+    check(init.version == pq::kProtocolVersionV2 && resp.version == pq::kProtocolVersionV2,
+          "both messages are version 2 (0x02)");
+    check(channel.size() == pq::kTLSExporterSize,
+          "TLS channel binding exporter is 32 bytes");
     check(init.profile == resp.profile && init.scheme == resp.scheme,
           "the responder echoed the profile and the scheme it was offered");
     check(init.chain == chain && resp.chain == chain, "and the chain");
     check(init.mldsa_pub.size() == 1952 && resp.mldsa_pub.size() == 1952,
           "both identities are ML-DSA-65 public keys");
-    check(init.sig.size() == 3309 && resp.sig.size() == 3309, "both signatures are ML-DSA-65");
+    check(init.sig.size() == 3309 && resp.sig.size() == 3309 && finish_sig.size() == 3309,
+          "all three V2 signatures (INIT, RESP, FINISH) are ML-DSA-65");
     check(init.kem.size() == 1184 && resp.kem.size() == 1088,
           "an ML-KEM-768 public key went out and a ciphertext came back");
 
@@ -238,45 +243,57 @@ int main(int argc, char** argv) {
               pq::derive_node_id(resp.mldsa_pub, chain) == resp.node,
           "and the responder's, which Go derived independently");
 
-    // ── the two transcript prefixes ─────────────────────────────────────────
-    // Rebuilt here from the parsed fields, and each one is proven by the
-    // signature over it: a prefix that differed by a byte would not verify.
+    // ── the three V2 channel-bound transcripts (INIT, RESP, FINISH) ─────────
     const std::span<const std::uint8_t> init_prefix(init_frame.data(), init.prefix_len);
-    check(pq::verify(init.mldsa_pub, pq::kContextInitiator, init_prefix, init.sig),
-          "the initiator's signature holds over prefix_init, under its role");
-    check(!pq::verify(init.mldsa_pub, pq::kContextResponder, init_prefix, init.sig),
-          "and does not hold under the other role — the replay argument, checked");
+    const auto init_bound = pq::channel_bound(init_prefix, channel);
+    check(pq::verify(init.mldsa_pub, pq::kContextInitiator, init_bound, init.sig),
+          "the initiator's signature holds over channel_bound(prefix_init), under V2 initiator context");
+    check(!pq::verify(init.mldsa_pub, pq::kContextResponder, init_bound, init.sig),
+          "and does not hold under the responder context — the replay argument, checked");
+    check(!pq::verify(init.mldsa_pub, "NODE_PQ_HANDSHAKE_V1/initiator", init_bound, init.sig),
+          "and does not hold under the retired V1 initiator context");
+    check(!pq::verify(init.mldsa_pub, pq::kContextInitiator, init_prefix, init.sig),
+          "and does not hold without the TLS channel binding appended");
 
     std::vector<std::uint8_t> resp_prefix = init_frame;
     resp_prefix.insert(resp_prefix.end(), resp_frame.begin(),
                        resp_frame.begin() + long(resp.prefix_len));
-    check(pq::verify(resp.mldsa_pub, pq::kContextResponder, resp_prefix, resp.sig),
-          "the responder's signature holds over init_bytes ‖ its own fields");
-    check(!pq::verify(resp.mldsa_pub, pq::kContextInitiator, resp_prefix, resp.sig),
+    const auto resp_bound = pq::channel_bound(resp_prefix, channel);
+    check(pq::verify(resp.mldsa_pub, pq::kContextResponder, resp_bound, resp.sig),
+          "the responder's signature holds over channel_bound(init_bytes || resp_fields)");
+    check(!pq::verify(resp.mldsa_pub, pq::kContextInitiator, resp_bound, resp.sig),
           "and not under the initiator's role");
 
-    // ── and both signatures, re-made ────────────────────────────────────────
-    // The strongest form of the check: not "this signature verifies over the
-    // prefix I rebuilt" but "signing that prefix gives back these exact bytes".
-    // It holds only because the signing is deterministic.
+    // ── the binding, FINISH, the hash, and the key ──────────────────────────
+    const auto bound        = pq::bind_transcript(init_frame, resp_frame, init.profile, chain,
+                                                  init.mldsa_pub, resp.mldsa_pub);
+    const auto finish_bound = pq::channel_bound(bound, channel);
+    check(pq::verify(init.mldsa_pub, pq::kContextFinish, finish_bound, finish_sig),
+          "the 3rd V2 FINISH frame holds over channel_bound(bind_transcript)");
+    check(!pq::verify(init.mldsa_pub, pq::kContextInitiator, finish_bound, finish_sig),
+          "and FINISH does not verify under the initiator context");
+
+    // ── and all three signatures, re-made deterministically ─────────────────
+    // Native AWS-LC mldsa-native reproduces Go's cloudflare/circl bytes!
     {
-        const auto secret = unhex(j["initiator_secret"].get<std::string>());
-        const auto again  = pq::sign(secret, pq::kContextInitiator, init_prefix);
-        check(again.size() == init.sig.size() &&
-                  std::equal(again.begin(), again.end(), init.sig.begin()),
-              "signing prefix_init again gives the signature on the wire");
+        const auto secret_i = unhex(j["initiator_secret"].get<std::string>());
+        const auto again_i  = pq::sign(secret_i, pq::kContextInitiator, init_bound);
+        check(again_i.size() == init.sig.size() &&
+                  std::equal(again_i.begin(), again_i.end(), init.sig.begin()),
+              "signing channel_bound(prefix_init) reproduces Go's INIT signature byte for byte");
+        const auto again_f = pq::sign(secret_i, pq::kContextFinish, finish_bound);
+        check(again_f.size() == finish_sig.size() &&
+                  std::equal(again_f.begin(), again_f.end(), finish_sig.begin()),
+              "signing channel_bound(bound) reproduces Go's FINISH signature byte for byte");
     }
     {
-        const auto secret = unhex(j["responder_secret"].get<std::string>());
-        const auto again  = pq::sign(secret, pq::kContextResponder, resp_prefix);
-        check(again.size() == resp.sig.size() &&
-                  std::equal(again.begin(), again.end(), resp.sig.begin()),
-              "and signing prefix_resp gives the one GO put on the wire");
+        const auto secret_r = unhex(j["responder_secret"].get<std::string>());
+        const auto again_r  = pq::sign(secret_r, pq::kContextResponder, resp_bound);
+        check(again_r.size() == resp.sig.size() &&
+                  std::equal(again_r.begin(), again_r.end(), resp.sig.begin()),
+              "signing channel_bound(prefix_resp) reproduces Go's RESP signature byte for byte");
     }
 
-    // ── the binding, the hash, and the key ──────────────────────────────────
-    const auto bound  = pq::bind_transcript(init_frame, resp_frame, init.profile, chain,
-                                            init.mldsa_pub, resp.mldsa_pub);
     const auto digest = pq::transcript_hash(bound);
     const auto key    = pq::aead_key(init.scheme, secret, digest);
     check(hex(key) == j["aead_key"].get<std::string>(),
@@ -289,7 +306,8 @@ int main(int argc, char** argv) {
         broken[7] ^= 0x01;  // inside the chain id, which prefix_init covers
         const Message m = parse(broken);
         check(!pq::verify(m.mldsa_pub, pq::kContextInitiator,
-                          std::span<const std::uint8_t>(broken.data(), m.prefix_len), m.sig),
+                          pq::channel_bound(std::span<const std::uint8_t>(broken.data(), m.prefix_len), channel),
+                          m.sig),
               "one byte moved in INIT and the initiator's signature is refused");
     }
     {
@@ -298,8 +316,14 @@ int main(int argc, char** argv) {
         const Message m = parse(broken);
         std::vector<std::uint8_t> p = init_frame;
         p.insert(p.end(), broken.begin(), broken.begin() + long(m.prefix_len));
-        check(!pq::verify(m.mldsa_pub, pq::kContextResponder, p, m.sig),
+        check(!pq::verify(m.mldsa_pub, pq::kContextResponder, pq::channel_bound(p, channel), m.sig),
               "one byte moved in RESP and the responder's signature is refused");
+    }
+    {
+        auto broken_ch = channel;
+        broken_ch[0] ^= 0x01;
+        check(!pq::verify(init.mldsa_pub, pq::kContextFinish, pq::channel_bound(bound, broken_ch), finish_sig),
+              "one byte moved in the TLS channel exporter and FINISH is refused");
     }
     {
         auto other = secret;

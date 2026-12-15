@@ -190,8 +190,8 @@ int main() {
         check(body.size() == announced, "the greeting's length counts the body, big-endian");
         // 1 + 1 + 32 + 1 + 20 + (4+1952) + (4+1184) + (4+3309) = 6512.
         check(announced == 6512, "and an ML-KEM-768 INIT under ML-DSA-65 is 6512 bytes of it");
-        check(body[0] == 0x01 && body[1] == 0x01,
-              "which begins with the version and the profile, not a message tag");
+        check(body[0] == pq::kProtocolVersionV2 && body[1] == pq::kProfileStrictPQ,
+              "which begins with V2 version (0x02) and StrictPQ profile (0x01), not a message tag");
         std::printf("  greeting:  %s... %u bytes\n", hex(head, 4).c_str(), announced);
 
         dial.join();

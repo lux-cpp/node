@@ -64,17 +64,11 @@ bool parse_hex32(std::string s, std::array<std::uint8_t, 32>& out) {
 }
 
 // The chain-wide security profile, taken from the same place luxd takes it:
-// the genesis pin for this network. luxfi/genesis ships a
-// `securityProfile.json` per network — profileID 1, strict-PQ, for mainnet
-// (1), testnet (2) and local/localnet (1337); profileID 2, permissive, for
-// devnet (3). A network this table does not name is treated as strict-PQ,
-// which is the safe direction for a wrong guess: offering the handshake to a
-// peer that does not run it fails loudly on the first frame, whereas
-// withholding it conducts the link over bare TLS without saying so, and that
-// silent downgrade is what the profile exists to prevent.
+// the genesis pin for this network. luxfi/genesis (>= v1.16.27, commit 8dcc494)
+// pins profileID 1 (StrictPQ) across mainnet (1), testnet (2), devnet (3), and
+// local/localnet (1337).
 lux::node::peer::Profile profile_of(std::uint32_t network_id) {
-    using lux::node::peer::Profile;
-    return network_id == 3 ? Profile::Permissive : Profile::StrictPQ;
+    return lux::node::peer::profile_of(network_id);
 }
 
 bool split_host_port(const std::string& addr, std::string& host, std::uint16_t& port) {
