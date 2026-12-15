@@ -20,10 +20,54 @@
 #include "lux/node/vm.hpp"  // Id
 
 #include <cstdint>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace lux::node {
+
+// Canonical 9-environment registry entry: {lux, hanzo, zoo} x {mainnet, testnet, devnet}.
+//
+// Network ID (1=mainnet, 2=testnet, 3=devnet) is strictly distinct from the
+// EIP-155 EVM chain ID so validator peering and transaction signing never
+// alias. Each environment also carries an isolated signing domain string and
+// 32-byte domain hash (`signing_domain_id`), plus its LP-10603 consensus chain
+// id (`chain_id(evm_chain_id)`).
+struct EnvironmentSpec {
+    std::string   network;             // "lux" | "hanzo" | "zoo"
+    std::string   environment;         // "mainnet" | "testnet" | "devnet"
+    std::uint32_t network_id;          // 1 | 2 | 3 (distinct from evm_chain_id)
+    std::uint64_t evm_chain_id;        // EIP-155 chain ID
+    std::string   chain_alias;         // "c" | "hanzo" | "zoo"
+    std::string   endpoint;            // canonical public API endpoint
+    std::string   signing_domain;      // canonical isolated signing domain
+    Id            consensus_chain_id;  // chain_id(evm_chain_id)
+    Id            signing_domain_id;   // keccak256(signing_domain)
+};
+
+// All 9 canonical environments in deterministic order.
+[[nodiscard]] const std::vector<EnvironmentSpec>& environments();
+
+// Resolve a canonical (network, environment) pair, case-insensitively.
+[[nodiscard]] std::optional<EnvironmentSpec> find_environment(
+    std::string_view network, std::string_view environment);
+
+// Resolve a canonical environment by its EIP-155 EVM chain ID.
+[[nodiscard]] std::optional<EnvironmentSpec> find_environment_by_chain_id(
+    std::uint64_t evm_chain_id);
+
+// Whether `name` is one of the canonical network brands ("lux", "hanzo", "zoo").
+[[nodiscard]] bool is_canonical_network(std::string_view name);
+
+// Canonical isolated signing domain string for a network environment.
+[[nodiscard]] std::string make_signing_domain(std::string_view network,
+                                              std::string_view environment,
+                                              std::uint32_t    network_id,
+                                              std::uint64_t    evm_chain_id);
+
+// 32-byte keccak256 commitment to a signing domain string.
+[[nodiscard]] Id signing_domain_hash(std::string_view domain);
 
 // A network and the chain aliases it owns.
 struct Network {

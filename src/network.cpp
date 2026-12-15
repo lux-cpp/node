@@ -6,11 +6,35 @@
 #include <test/state/hash_utils.hpp>  // cevm::keccak256
 
 #include <algorithm>
+#include <cctype>
 #include <cstring>
 #include <string_view>
 
 namespace lux::node {
 namespace {
+
+std::string lower(std::string_view s) {
+    std::string out(s);
+    for (char& c : out) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return out;
+}
+
+EnvironmentSpec make_env(std::string_view network, std::string_view environment,
+                         std::uint32_t network_id, std::uint64_t evm_chain_id,
+                         std::string_view chain_alias, std::string_view endpoint) {
+    const std::string dom = make_signing_domain(network, environment, network_id, evm_chain_id);
+    return EnvironmentSpec{
+        .network            = std::string(network),
+        .environment        = std::string(environment),
+        .network_id         = network_id,
+        .evm_chain_id       = evm_chain_id,
+        .chain_alias        = std::string(chain_alias),
+        .endpoint           = std::string(endpoint),
+        .signing_domain     = dom,
+        .consensus_chain_id = chain_id(evm_chain_id),
+        .signing_domain_id  = signing_domain_hash(dom),
+    };
+}
 
 // THE ownership table, and the one place a chain id becomes a name.
 //
@@ -70,6 +94,60 @@ Id chain_id(std::uint64_t eth) {
     Id out{};
     std::memcpy(out.data(), h.bytes, 32);
     return out;
+}
+
+std::string make_signing_domain(std::string_view network, std::string_view environment,
+                                std::uint32_t network_id, std::uint64_t evm_chain_id) {
+    return "lux-domain:v1:" + lower(network) + ":" + lower(environment) + ":" +
+           std::to_string(network_id) + ":" + std::to_string(evm_chain_id);
+}
+
+Id signing_domain_hash(std::string_view domain) {
+    const auto h = cevm::keccak256(
+        {reinterpret_cast<const std::uint8_t*>(domain.data()), domain.size()});
+    Id out{};
+    std::memcpy(out.data(), h.bytes, 32);
+    return out;
+}
+
+const std::vector<EnvironmentSpec>& environments() {
+    static const std::vector<EnvironmentSpec> all{
+        // Lux: 1/96369, 2/96368, 3/96367
+        make_env("lux",   "mainnet", 1,  96369, "c",     "https://api.lux.network"),
+        make_env("lux",   "testnet", 2,  96368, "c",     "https://api-testnet.lux.network"),
+        make_env("lux",   "devnet",  3,  96367, "c",     "https://api-devnet.lux.network"),
+        // Hanzo: 1/36963, 2/36962, 3/36964
+        make_env("hanzo", "mainnet", 1,  36963, "hanzo", "https://api.hanzo.network"),
+        make_env("hanzo", "testnet", 2,  36962, "hanzo", "https://api-testnet.hanzo.network"),
+        make_env("hanzo", "devnet",  3,  36964, "hanzo", "https://api-devnet.hanzo.network"),
+        // Zoo: 1/200200, 2/200201, 3/200202
+        make_env("zoo",   "mainnet", 1, 200200, "zoo",   "https://api.zoo.ngo"),
+        make_env("zoo",   "testnet", 2, 200201, "zoo",   "https://api-testnet.zoo.ngo"),
+        make_env("zoo",   "devnet",  3, 200202, "zoo",   "https://api-devnet.zoo.ngo"),
+    };
+    return all;
+}
+
+std::optional<EnvironmentSpec> find_environment(std::string_view network,
+                                                std::string_view environment) {
+    const std::string net = lower(network);
+    const std::string env = lower(environment);
+    for (const auto& entry : environments()) {
+        if (entry.network == net && entry.environment == env) return entry;
+    }
+    return std::nullopt;
+}
+
+std::optional<EnvironmentSpec> find_environment_by_chain_id(std::uint64_t evm_chain_id) {
+    for (const auto& entry : environments()) {
+        if (entry.evm_chain_id == evm_chain_id) return entry;
+    }
+    return std::nullopt;
+}
+
+bool is_canonical_network(std::string_view name) {
+    const std::string net = lower(name);
+    return net == "lux" || net == "hanzo" || net == "zoo";
 }
 
 }  // namespace lux::node

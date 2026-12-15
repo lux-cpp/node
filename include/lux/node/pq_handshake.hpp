@@ -58,6 +58,15 @@ inline constexpr std::uint8_t kKEMSchemeMLKEM768 = 0x01;
 inline constexpr std::uint8_t kProfileStrictPQ    = 0x01;
 inline constexpr std::uint8_t kProtocolVersionV1  = 0x01;
 
+// FIPS 204 (ML-DSA-65) and FIPS 203 (ML-KEM-768) fixed wire sizes.
+inline constexpr std::size_t kMLDSA65PublicKeySize     = 1952;
+inline constexpr std::size_t kMLDSA65SecretKeySize     = 4032;
+inline constexpr std::size_t kMLDSA65SignatureSize     = 3309;
+inline constexpr std::size_t kMLKEM768PublicKeySize    = 1184;
+inline constexpr std::size_t kMLKEM768SecretKeySize    = 2400;
+inline constexpr std::size_t kMLKEM768CiphertextSize   = 1088;
+inline constexpr std::size_t kMLKEM768SharedSecretSize = 32;
+
 // THE ROLE IS PART OF THE SIGNED MESSAGE, and that is the whole of the replay
 // argument: without it a responder's signature is a well-formed initiator's
 // signature over the same bytes. The version is in there for the same reason,
@@ -157,6 +166,16 @@ inline constexpr std::uint32_t kFrameMax = 16u * 1024u;
 // at once and telling you neither.
 [[nodiscard]] bool verify(std::span<const std::uint8_t> public_key, std::string_view ctx,
                           std::span<const std::uint8_t> message, std::span<const std::uint8_t> sig);
+
+// Encapsulate a fresh ML-KEM-768 shared secret against `peer_kem_pub`.
+// Exposed for responder/test paths so no caller reaches around this module
+// into an underlying crypto library directly.
+struct KemEncapsulation {
+    std::vector<std::uint8_t>    ciphertext;
+    std::array<std::uint8_t, 32> shared_secret{};
+};
+[[nodiscard]] std::optional<KemEncapsulation> kem_encapsulate(
+    std::span<const std::uint8_t> peer_kem_pub);
 
 // What a completed handshake proves and produces. `ok == false` means the
 // link must be dropped — there is no partial-trust state in this protocol.

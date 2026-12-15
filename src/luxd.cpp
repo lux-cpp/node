@@ -41,7 +41,9 @@ const lux::node::Spec kLocal{
     "9011e888251ab053b7bd1cdb598db4f9ded94714": {"balance": "0x21e19e0c9bab2400000"}
   }
 })",
-    .vm = "/usr/local/libexec/lux/cevm",
+    .vm           = "/usr/local/libexec/lux/cevm",
+    .network_name = "lux",
+    .environment  = "local",
 };
 
 const std::array kSpecs{kLocal};

@@ -3,9 +3,8 @@
 # lux-cpp/node, compiled and tested from source. The build context is this
 # repository; every other source is fetched at a commit pinned below:
 #
-#   luxcrypto  luxfi/crypto `make dist`: libluxcrypto.a, the ML-DSA-65 and
-#              ML-KEM-768 of the post-quantum peer handshake, as a Go c-archive
-#   deps       AWS-LC, cevm's Conan dependencies, the consensus engine and cevm
+#   deps       AWS-LC (TLS 1.3 X25519MLKEM768 + native ML-DSA-65 / ML-KEM-768),
+#              cevm's Conan dependencies, the consensus engine and cevm
 #   test       every test target, run by ctest (`--target test`)
 #   binaries   luxd, lux-join, and cevm — the EVM plugin luxd runs its chain in
 #   runtime    gcr.io/distroless/cc-debian12:nonroot and the binaries
@@ -52,9 +51,6 @@ ARG LUX_CPP_ED25519_DONNA=805dc05f47d3dfaa574cea16fd78321d63b6b17d
 ARG LUX_CPP_BLAKE3_REFERENCE=38173020aa1f643c904f8f0f0340e16f31f01cfc
 ARG LUXFI_C_KZG_4844=9763b8f10ea45221f383e6f6500b78eb4e4ad748
 ARG LUXFI_SR25519_CRUST=0cb4dc4d96e20c4b3dd6d520a43544ea55921ec4
-# The last luxfi/crypto whose go directive golang:1.26.8 builds. main after it
-# moves the directive to 1.27.1 and changes no Go source.
-ARG LUXFI_CRYPTO=923186d4163bf15acf537f96b679a1f7f7915a64
 ARG AWS_LC=7b627926398b6bb786296132b22dbb37bab7649f
 
 # ── fetch ───────────────────────────────────────────────────────────────────
@@ -133,22 +129,6 @@ fetch() {
   git -C "$dir" checkout -q --detach FETCH_HEAD
   test "$(git -C "$dir" rev-parse HEAD)" = "$sha"
 }
-EOF
-
-# ── luxcrypto ───────────────────────────────────────────────────────────────
-# A Go c-archive, so Go builds it and the C++ stage takes the archive. Public
-# sources and modules: this stage is given no token.
-FROM golang:1.26.8-bookworm@sha256:a688600ca24f8a4d3ca77f95b0dd40704a9fc787c826660eb7ba0b641b8b175d AS luxcrypto
-COPY --from=scripts /fetch.sh /usr/local/lib/fetch.sh
-ARG LUXFI_CRYPTO
-RUN <<'EOF'
-set -eu
-. /usr/local/lib/fetch.sh
-fetch luxfi/crypto refs/heads/main "$LUXFI_CRYPTO" /src/lux/crypto
-cd /src/lux/crypto
-go mod download github.com/luxfi/accel
-make dist
-test -s dist/libluxcrypto.a
 EOF
 
 # ── builder ─────────────────────────────────────────────────────────────────
@@ -241,18 +221,16 @@ fetch lux-gpu/gpu-kernels refs/heads/main "$LUX_GPU_KERNELS"   /src/lux-private/
 sealed
 EOF
 
-# Where the node looks for it: ../../lux/crypto/dist from its source directory,
-# /src/lux-cpp/node.
-COPY --from=luxcrypto /src/lux/crypto/dist /src/lux/crypto/dist
-
 COPY . /src/lux-cpp/node
 
 # One configure for both the tests and the binaries, so what is tested is what
-# ships: Release, the same flags, the same toolchain.
+# ships: Release, the same flags, the same toolchain. Native AWS-LC PQ
+# (LUX_NODE_NATIVE_PQ=ON) replaces libluxcrypto.a cleanly with zero Go runtime.
 RUN cmake -S /src/lux-cpp/node -B /src/build -G Ninja \
       -DCMAKE_TOOLCHAIN_FILE=/src/cevm-conan/build/Release/generators/conan_toolchain.cmake \
       -DCMAKE_BUILD_TYPE=Release \
       -DCMAKE_CXX_FLAGS_RELEASE="-O3 -DNDEBUG" \
+      -DLUX_NODE_NATIVE_PQ=ON \
       -DCONSENSUS_DIR=/src/lux-cpp/consensus \
       -DCEVM_DIR=/src/luxcpp/cevm \
       -DLUXCPP_ROOT=/src/luxcpp \
@@ -275,8 +253,8 @@ RUN cmake --build /src/build && \
 # Then two checks before anything ships: the binaries need no library the
 # runtime lacks (a Conan .so, or a system libssl in place of AWS-LC, would pass
 # here and fail on first exec there), and luxd runs. --publish on a throwaway
-# directory makes an ML-DSA-65 identity through libluxcrypto's Go runtime and a
-# BLS key, and prints the committee line the BLS key signs.
+# directory makes an ML-DSA-65 identity through native AWS-LC and a BLS key,
+# and prints the committee line the BLS key signs.
 FROM builder AS binaries
 RUN <<'EOF'
 set -eu

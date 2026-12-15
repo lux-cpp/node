@@ -19,7 +19,8 @@
 #include <unistd.h>
 #include <fcntl.h>
 
-#include <libluxcrypto.h>
+#include "lux/node/pq_handshake.hpp"
+
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -430,9 +431,9 @@ Keys parse(std::string_view value) {
     const auto bls = unhex("signer_key", field_of(doc, "signer_key"), k.bls_secret.size());
     std::copy(bls.begin(), bls.end(), k.bls_secret.begin());
     k.mldsa_public = unhex("mldsa_public_key", field_of(doc, "mldsa_public_key"),
-                           std::size_t(mldsa65_pk_size()));
+                           pq::kMLDSA65PublicKeySize);
     k.mldsa_secret = unhex("mldsa_secret_key", field_of(doc, "mldsa_secret_key"),
-                           std::size_t(mldsa65_sk_size()));
+                           pq::kMLDSA65SecretKeySize);
 
     // The two halves must be one keypair: a validator named by one key and
     // signing with another is refused at the door by every peer, and looks like

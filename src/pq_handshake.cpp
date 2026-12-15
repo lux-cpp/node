@@ -12,48 +12,104 @@
 #include <fstream>
 #include <stdexcept>
 
-// lux-crypto's C ABI, INCLUDED rather than transcribed.
-//
-// These have C linkage, so a declaration whose parameter order disagrees with
-// the definition links cleanly and the arguments arrive in the wrong registers.
-// The four are (char*, int) pairs, so every permutation compiles. This file has
-// now been on both sides of that: it was written for the PUBLISHED order — the
-// message before the context — and then "corrected" to a local snapshot of the
-// library whose _ctx pair is in the other order, which is a copy nobody
-// publishes. The header that ships beside the archive is the one statement of
-// the ABI, so it is the one this file reads; and `round_trips` in
-// pq_handshake_test is what says the two agree, because nothing else can.
-//
-// The symptom of a swap is worth knowing, because it does not look like one: a
-// FIPS 204 context is capped at 255 bytes, so a transcript passed as the
-// context is refused only when it is LONGER than that. Everything shorter
-// signs and verifies. It reads as a message-size limit and is nothing of the
-// kind.
-//
-// The `_ctx` variants exist because the unqualified mldsa65_sign/verify
-// hardcode an EMPTY FIPS 204 context, and the same bytes signed under a
-// different context are a different signature.
+#ifdef LUX_NODE_NATIVE_PQ
+// Pure C/C++ FIPS 204 ML-DSA-65 + FIPS 203 ML-KEM-768 via AWS-LC's formally
+// verified mldsa-native / mlkem-native implementations (already linked for
+// TLS 1.3 X25519MLKEM768). Eliminates the Go c-archive (libluxcrypto.a) and
+// embedded Go runtime completely.
+#include <ml_dsa.h>
+#include <ml_kem.h>
+#include <openssl/mem.h>
+#else
+// Legacy Go c-archive fallback (-DLUX_NODE_NATIVE_PQ=OFF).
 #include <libluxcrypto.h>
+#endif
 
 namespace lux::node::pq {
 
+#ifdef LUX_NODE_NATIVE_PQ
+static_assert(kMLDSA65PublicKeySize == MLDSA65_PUBLIC_KEY_BYTES);
+static_assert(kMLDSA65SecretKeySize == MLDSA65_PRIVATE_KEY_BYTES);
+static_assert(kMLDSA65SignatureSize == MLDSA65_SIGNATURE_BYTES);
+static_assert(kMLKEM768PublicKeySize == MLKEM768_PUBLIC_KEY_BYTES);
+static_assert(kMLKEM768SecretKeySize == MLKEM768_SECRET_KEY_BYTES);
+static_assert(kMLKEM768CiphertextSize == MLKEM768_CIPHERTEXT_BYTES);
+static_assert(kMLKEM768SharedSecretSize == MLKEM768_SHARED_SECRET_LEN);
+#endif
+
 namespace {
 
-// THE ARGUMENT ORDER, SAID ONCE. Secret, then MESSAGE, then context — the
-// order the published library declares, for all three of sign, sign-det and
-// verify. Everything else in this file asks for a signature by name.
-//
-// AND IT IS THE DETERMINISTIC ENTRY POINT. FIPS 204 signing is hedged by
-// default and that is the right default in general — the per-signature
-// randomness is defence in depth against side-channel leakage. It is the wrong
-// one here: LP-10602 mandates deterministic signing so that a handshake can be
-// written down and reproduced, and Go's node signs it that way
-// (`mldsa65.SignTo(..., randomized=false)`). Signed hedged, this node could
-// verify a published vector and never reproduce one.
+// Deterministic FIPS 204 ML-DSA-65 signing with context (LP-10602).
+// Under AWS-LC (`LUX_NODE_NATIVE_PQ`), calls `ml_dsa_65_sign_internal` with
+// pure-ML-DSA domain prefix `0x00 || len(ctx) || ctx` and all-zero `rnd`
+// (exact FIPS 204 Algorithm 2 deterministic variant, byte-for-byte identical
+// to Go's `cloudflare/circl mldsa65.SignTo(..., randomized=false)`).
+
+bool kem_keypair_impl(std::vector<std::uint8_t>& pk, std::vector<std::uint8_t>& sk) {
+#ifdef LUX_NODE_NATIVE_PQ
+    pk.resize(kMLKEM768PublicKeySize);
+    sk.resize(kMLKEM768SecretKeySize);
+    std::size_t pkl = pk.size(), skl = sk.size();
+    if (ml_kem_768_keypair(pk.data(), &pkl, sk.data(), &skl) != ML_KEM_SUCCESS) return false;
+    pk.resize(pkl);
+    sk.resize(skl);
+    return true;
+#else
+    pk.resize(static_cast<std::size_t>(mlkem768_pk_size()));
+    sk.resize(static_cast<std::size_t>(mlkem768_sk_size()));
+    int pkl = int(pk.size()), skl = int(sk.size());
+    if (mlkem768_keypair(reinterpret_cast<char*>(pk.data()), &pkl,
+                         reinterpret_cast<char*>(sk.data()), &skl) != 0)
+        return false;
+    pk.resize(std::size_t(pkl));
+    sk.resize(std::size_t(skl));
+    return true;
+#endif
+}
+
+bool kem_decapsulate_impl(std::span<const std::uint8_t> sk,
+                          std::span<const std::uint8_t> ct,
+                          std::array<std::uint8_t, 32>& shared_secret) {
+#ifdef LUX_NODE_NATIVE_PQ
+    if (sk.size() != kMLKEM768SecretKeySize || ct.size() != kMLKEM768CiphertextSize) return false;
+    std::size_t ssl = shared_secret.size();
+    return ml_kem_768_decapsulate(shared_secret.data(), &ssl, ct.data(), sk.data()) == ML_KEM_SUCCESS &&
+           ssl == shared_secret.size();
+#else
+    int ss_len = int(shared_secret.size());
+    return mlkem768_decapsulate(
+               reinterpret_cast<char*>(const_cast<std::uint8_t*>(sk.data())), int(sk.size()),
+               const_cast<char*>(reinterpret_cast<const char*>(ct.data())), int(ct.size()),
+               reinterpret_cast<char*>(shared_secret.data()), &ss_len) == 0;
+#endif
+}
+
 }  // namespace
 
 std::vector<std::uint8_t> sign(std::span<const std::uint8_t> secret, std::string_view ctx,
                                std::span<const std::uint8_t> message) {
+#ifdef LUX_NODE_NATIVE_PQ
+    if (secret.size() != kMLDSA65SecretKeySize || ctx.size() > 255) return {};
+    std::array<std::uint8_t, 2 + 255> pre{};
+    pre[0] = 0x00;  // pure ML-DSA (FIPS 204 Algorithm 2, M' prefix)
+    pre[1] = static_cast<std::uint8_t>(ctx.size());
+    if (!ctx.empty()) std::memcpy(pre.data() + 2, ctx.data(), ctx.size());
+
+    static constexpr std::uint8_t kZeroRnd[MLDSA65_SIGNATURE_SEED_BYTES]{};
+    static constexpr std::uint8_t kEmpty = 0;
+    const std::uint8_t*           mptr   = message.empty() ? &kEmpty : message.data();
+
+    std::vector<std::uint8_t> sig(kMLDSA65SignatureSize);
+    std::size_t               sig_len = sig.size();
+    if (ml_dsa_65_sign_internal(secret.data(), sig.data(), &sig_len,
+                                mptr, message.size(),
+                                pre.data(), 2 + ctx.size(),
+                                kZeroRnd) != ML_DSA_SUCCESS) {
+        return {};
+    }
+    sig.resize(sig_len);
+    return sig;
+#else
     std::vector<std::uint8_t> sig(static_cast<std::size_t>(mldsa65_sig_size()));
     int                       len = int(sig.size());
     const int                 rc  = mldsa65_sign_ctx_det(
@@ -64,15 +120,60 @@ std::vector<std::uint8_t> sign(std::span<const std::uint8_t> secret, std::string
     if (rc != 0) return {};
     sig.resize(std::size_t(len));
     return sig;
+#endif
 }
 
 bool verify(std::span<const std::uint8_t> public_key, std::string_view ctx,
             std::span<const std::uint8_t> message, std::span<const std::uint8_t> sig) {
+#ifdef LUX_NODE_NATIVE_PQ
+    if (public_key.size() != kMLDSA65PublicKeySize || sig.size() != kMLDSA65SignatureSize ||
+        ctx.size() > 255) {
+        return false;
+    }
+    static constexpr std::uint8_t kEmpty = 0;
+    const std::uint8_t*           mptr   = message.empty() ? &kEmpty : message.data();
+    const std::uint8_t*           cptr   = ctx.empty()
+                                               ? &kEmpty
+                                               : reinterpret_cast<const std::uint8_t*>(ctx.data());
+    return ml_dsa_65_verify(public_key.data(), sig.data(), sig.size(),
+                            mptr, message.size(), cptr, ctx.size()) == ML_DSA_SUCCESS;
+#else
     return mldsa65_verify_ctx(
                const_cast<char*>(reinterpret_cast<const char*>(public_key.data())), int(public_key.size()),
                const_cast<char*>(reinterpret_cast<const char*>(message.data())), int(message.size()),
                const_cast<char*>(ctx.data()), int(ctx.size()),
                const_cast<char*>(reinterpret_cast<const char*>(sig.data())), int(sig.size())) == 0;
+#endif
+}
+
+std::optional<KemEncapsulation> kem_encapsulate(std::span<const std::uint8_t> peer_kem_pub) {
+#ifdef LUX_NODE_NATIVE_PQ
+    if (peer_kem_pub.size() != kMLKEM768PublicKeySize) return std::nullopt;
+    KemEncapsulation out;
+    out.ciphertext.resize(kMLKEM768CiphertextSize);
+    std::size_t ctl = out.ciphertext.size(), ssl = out.shared_secret.size();
+    if (ml_kem_768_encapsulate(out.ciphertext.data(), &ctl,
+                               out.shared_secret.data(), &ssl,
+                               peer_kem_pub.data()) != ML_KEM_SUCCESS ||
+        ssl != out.shared_secret.size()) {
+        return std::nullopt;
+    }
+    out.ciphertext.resize(ctl);
+    return out;
+#else
+    KemEncapsulation out;
+    out.ciphertext.resize(static_cast<std::size_t>(mlkem768_ct_size()));
+    int ctl = int(out.ciphertext.size()), ssl = int(out.shared_secret.size());
+    if (mlkem768_encapsulate(
+            const_cast<char*>(reinterpret_cast<const char*>(peer_kem_pub.data())),
+            int(peer_kem_pub.size()),
+            reinterpret_cast<char*>(out.ciphertext.data()), &ctl,
+            reinterpret_cast<char*>(out.shared_secret.data()), &ssl) != 0) {
+        return std::nullopt;
+    }
+    out.ciphertext.resize(std::size_t(ctl));
+    return out;
+#endif
 }
 
 namespace {
@@ -239,9 +340,14 @@ Identity Identity::open(const std::filesystem::path& dir) {
 }
 
 Identity Identity::make() {
-    // Sized from the library, and NOT written as `vector<uint8_t> pk(size_t(f()))`:
-    // that declares a FUNCTION taking a `size_t(*)()`. The most vexing parse, and
-    // the reason this file had never been compiled.
+#ifdef LUX_NODE_NATIVE_PQ
+    std::vector<std::uint8_t> pk(kMLDSA65PublicKeySize), sk(kMLDSA65SecretKeySize);
+    std::uint8_t              seed[MLDSA65_KEYGEN_SEED_BYTES]{};
+    const int                 rc = ml_dsa_65_keypair(pk.data(), sk.data(), seed);
+    OPENSSL_cleanse(seed, sizeof(seed));
+    if (rc != ML_DSA_SUCCESS) throw std::runtime_error("pq: ml_dsa_65_keypair failed");
+    return of(std::move(pk), std::move(sk));
+#else
     const auto                pk_size = static_cast<std::size_t>(mldsa65_pk_size());
     const auto                sk_size = static_cast<std::size_t>(mldsa65_sk_size());
     std::vector<std::uint8_t> pk(pk_size), sk(sk_size);
@@ -252,6 +358,7 @@ Identity Identity::make() {
     pk.resize(std::size_t(pk_len));
     sk.resize(std::size_t(sk_len));
     return of(std::move(pk), std::move(sk));
+#endif
 }
 
 Identity Identity::of(std::vector<std::uint8_t> public_key, std::vector<std::uint8_t> secret_key) {
@@ -274,17 +381,10 @@ Outcome run_initiator(const Identity& id,
     // 1. Fresh ML-KEM-768 keypair for this session only (never persisted —
     //    matches Go's InitiateHandshake, which calls GenerateKEMKeypair anew
     //    on every dial).
-    std::vector<std::uint8_t> kem_pk(static_cast<std::size_t>(mlkem768_pk_size()));
-    std::vector<std::uint8_t> kem_sk(static_cast<std::size_t>(mlkem768_sk_size()));
-    {
-        int pkl = int(kem_pk.size()), skl = int(kem_sk.size());
-        if (mlkem768_keypair(reinterpret_cast<char*>(kem_pk.data()), &pkl,
-                             reinterpret_cast<char*>(kem_sk.data()), &skl) != 0) {
-            out.error = "mlkem768_keypair failed";
-            return out;
-        }
-        kem_pk.resize(std::size_t(pkl));
-        kem_sk.resize(std::size_t(skl));
+    std::vector<std::uint8_t> kem_pk, kem_sk;
+    if (!kem_keypair_impl(kem_pk, kem_sk)) {
+        out.error = "mlkem768_keypair failed";
+        return out;
     }
 
     // 2. INIT transcriptPrefix: ProtocolVersion, Profile, ChainID, KEMScheme,
@@ -349,15 +449,15 @@ Outcome run_initiator(const Identity& id,
     if (resp_chain != chain_id) { out.error = "RESP: ChainID mismatch"; return out; }
     if (resp_kem_scheme != kKEMSchemeMLKEM768) { out.error = "RESP: unexpected KEMScheme"; return out; }
     if (resp_node_id == std::array<std::uint8_t, 20>{}) { out.error = "RESP: NodeID is zero"; return out; }
-    if (resp_mldsa_pub.size() != std::size_t(mldsa65_pk_size())) {
+    if (resp_mldsa_pub.size() != kMLDSA65PublicKeySize) {
         out.error = "RESP: ML-DSA public key is the wrong size";
         return out;
     }
-    if (resp_kem_ct.size() != std::size_t(mlkem768_ct_size())) {
+    if (resp_kem_ct.size() != kMLKEM768CiphertextSize) {
         out.error = "RESP: KEM ciphertext is the wrong size";
         return out;
     }
-    if (resp_sig.size() != std::size_t(mldsa65_sig_size())) {
+    if (resp_sig.size() != kMLDSA65SignatureSize) {
         out.error = "RESP: signature is the wrong size";
         return out;
     }
@@ -386,16 +486,9 @@ Outcome run_initiator(const Identity& id,
 
     // 7. Decapsulate to recover the shared secret.
     std::array<std::uint8_t, 32> shared_secret{};
-    {
-        int ss_len = int(shared_secret.size());
-        if (mlkem768_decapsulate(reinterpret_cast<char*>(const_cast<std::uint8_t*>(kem_sk.data())),
-                                 int(kem_sk.size()),
-                                 const_cast<char*>(reinterpret_cast<const char*>(resp_kem_ct.data())),
-                                 int(resp_kem_ct.size()),
-                                 reinterpret_cast<char*>(shared_secret.data()), &ss_len) != 0) {
-            out.error = "mlkem768_decapsulate failed";
-            return out;
-        }
+    if (!kem_decapsulate_impl(kem_sk, resp_kem_ct, shared_secret)) {
+        out.error = "mlkem768_decapsulate failed";
+        return out;
     }
 
     // 8. Bind both messages and both identities, hash, and derive the key.
@@ -475,15 +568,15 @@ Outcome run_responder(const Identity& id,
     if (chain != chain_id) { out.error = "INIT: ChainID mismatch"; return out; }
     if (scheme != kKEMSchemeMLKEM768) { out.error = "INIT: unexpected KEMScheme"; return out; }
     if (peer_node_id == std::array<std::uint8_t, 20>{}) { out.error = "INIT: NodeID is zero"; return out; }
-    if (peer_mldsa_pub.size() != std::size_t(mldsa65_pk_size())) {
+    if (peer_mldsa_pub.size() != kMLDSA65PublicKeySize) {
         out.error = "INIT: ML-DSA public key is the wrong size";
         return out;
     }
-    if (peer_kem_pub.size() != std::size_t(mlkem768_pk_size())) {
+    if (peer_kem_pub.size() != kMLKEM768PublicKeySize) {
         out.error = "INIT: KEM public key is the wrong size";
         return out;
     }
-    if (peer_sig.size() != std::size_t(mldsa65_sig_size())) {
+    if (peer_sig.size() != kMLDSA65SignatureSize) {
         out.error = "INIT: signature is the wrong size";
         return out;
     }
@@ -500,19 +593,13 @@ Outcome run_responder(const Identity& id,
     // 3. Encapsulate against the initiator's KEM key. This side HOLDS the
     //    secret rather than recovering it — the asymmetry the initiator's
     //    decapsulate mirrors.
-    std::vector<std::uint8_t>    kem_ct(static_cast<std::size_t>(mlkem768_ct_size()));
-    std::array<std::uint8_t, 32> shared_secret{};
-    {
-        int ctl = int(kem_ct.size()), ssl = int(shared_secret.size());
-        if (mlkem768_encapsulate(const_cast<char*>(reinterpret_cast<const char*>(peer_kem_pub.data())),
-                                 int(peer_kem_pub.size()),
-                                 reinterpret_cast<char*>(kem_ct.data()), &ctl,
-                                 reinterpret_cast<char*>(shared_secret.data()), &ssl) != 0) {
-            out.error = "mlkem768_encapsulate failed";
-            return out;
-        }
-        kem_ct.resize(std::size_t(ctl));
+    const auto encap = kem_encapsulate(peer_kem_pub);
+    if (!encap) {
+        out.error = "mlkem768_encapsulate failed";
+        return out;
     }
+    const auto& kem_ct        = encap->ciphertext;
+    const auto& shared_secret = encap->shared_secret;
 
     // 4. This node's own fields, signed with the WHOLE INIT in front of them.
     const auto            me = id.node_id();

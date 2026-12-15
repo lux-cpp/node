@@ -19,17 +19,22 @@
 namespace lux::node {
 
 struct Spec {
-    std::string   name;      // what --network selects: "mainnet", "testnet", …
+    std::string   name;      // legacy/short selector: "mainnet", "testnet", "local", …
     std::string   client;    // what web3_clientVersion answers: "zooai/zood/v0.1.0"
     std::string   endpoint;  // the network's public API
-    std::uint32_t network;   // the id validators greet each other under
+    std::uint32_t network;   // the id validators greet each other under (1/2/3/1337)
     std::uint64_t chain;     // the id an EVM transaction is signed against
-    std::string   genesis;   // the chain's genesis document, as JSON
+    std::string   genesis;   // the chain's genesis document, as JSON (optional with --genesis-file)
     std::string   vm;        // the EVM plugin the chain runs in
+    std::string   network_name{};  // canonical network brand ("lux" | "hanzo" | "zoo")
+    std::string   environment{};   // canonical environment ("mainnet" | "testnet" | "devnet" | "local")
 };
 
-// Run a node on the spec `--network NAME` selects, or on the first when the
-// command line names none. Returns the process exit status.
+// Run a node on the spec selected by `--network` / `--environment` (or the
+// first spec when neither is given). Supports both legacy single-flag
+// `--network <spec-name>` and canonical `--network <lux|hanzo|zoo>
+// --environment <mainnet|testnet|devnet>` (with optional `--genesis-file`).
+// Returns the process exit status.
 int run(std::span<const Spec> specs, int argc, char** argv);
 
 }  // namespace lux::node

@@ -8,6 +8,7 @@
 // refusal here is a 2 that a good spec does not get, rather than the usage
 // error a missing committee would also produce.
 
+#include "lux/node/network.hpp"
 #include "lux/node/spec.hpp"
 
 #include <array>
@@ -15,6 +16,7 @@
 #include <cstdlib>
 #include <unistd.h>
 #include <filesystem>
+#include <set>
 #include <sstream>
 #include <fstream>
 #include <string>
@@ -124,6 +126,50 @@ int main() {
         const int rc = run_with(std::array{good}, {"--data", dir, "--committee", dir + "/committee", "--peers",
                                                    "127.0.0.1:1", "--mesh-host", "pod.local"});
         check(rc == 2, "--mesh-host that is not an IPv4 address is refused before anything starts");
+        std::filesystem::remove_all(dir);
+    }
+
+    // --help exits cleanly without touching disk or requiring committee/peers.
+    check(run_with(std::array{good}, {"--help"}) == 0, "--help prints usage and exits 0");
+    check(run_with(std::array{good}, {"-h"}) == 0, "-h prints usage and exits 0");
+
+    // Canonical 9-environment CLI resolution: --network <lux|hanzo|zoo>
+    // --environment <mainnet|testnet|devnet> --genesis-file <path>.
+    {
+        char tmpl[] = "/tmp/lux-run-9env-XXXXXX";
+        const std::string dir = ::mkdtemp(tmpl);
+        std::set<std::string> published;
+        bool all_ok = true;
+        for (const auto& env : environments()) {
+            const std::string gpath = dir + "/" + env.network + "-" + env.environment + ".json";
+            std::ofstream(gpath) << R"({"config":{"chainId":)" << env.evm_chain_id
+                                 << R"(},"alloc":{}})";
+            const int rc = publish_into(
+                dir, std::array{good},
+                {"--network", env.network, "--environment", env.environment,
+                 "--genesis-file", gpath});
+            if (rc != 0) all_ok = false;
+            published.insert(read_all(dir + "/published"));
+        }
+        check(all_ok, "all 9 --network/--environment pairs publish cleanly with --genesis-file");
+        check(published.size() == 9,
+              "all 9 --network/--environment pairs produce distinct published committee lines");
+
+        // Refused without --genesis-file when no built-in genesis exists.
+        check(publish(std::array{good}, {"--network", "hanzo", "--environment", "mainnet"}) == 2,
+              "registry environment without built-in genesis is refused when --genesis-file is omitted");
+
+        // Refused when --genesis-file chainId disagrees with selected environment.
+        const std::string wrong = dir + "/wrong.json";
+        std::ofstream(wrong) << R"({"config":{"chainId":96369},"alloc":{}})";
+        check(publish(std::array{good}, {"--network", "zoo", "--environment", "mainnet",
+                                         "--genesis-file", wrong}) == 2,
+              "--genesis-file with mismatched chainId is refused");
+
+        // Unknown network/environment pair is refused.
+        check(publish(std::array{good}, {"--network", "lux", "--environment", "bogus"}) == 2,
+              "unknown --environment is refused");
+
         std::filesystem::remove_all(dir);
     }
 
