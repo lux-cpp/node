@@ -115,6 +115,11 @@ inline void ignore_sigpipe() {
 // instead of holding a Node* is what keeps the transport free of consensus.
 using VoteSink = std::function<void(const lux::consensus::SignedVote&)>;
 
+// Pre-emission gate run BEFORE a locally-signed vote is self-echoed or written
+// to any peer socket. Returning false suppresses the vote completely (used by
+// the durable anti-equivocation vote journal to enforce write+fsync-before-emit).
+using BroadcastGuard = std::function<bool(const lux::consensus::SignedVote&)>;
+
 // Where a non-vote frame goes. One handler per msg type, registered by the host;
 // an unregistered type is dropped, so a peer cannot make this node do work by
 // naming a message it does not serve.
@@ -194,8 +199,13 @@ public:
     // Peers dropped so far by the eviction rule (observability / tests).
     std::size_t evicted() const noexcept { return evicted_; }
 
+    // Install a pre-emission guard checked before every locally-originated vote
+    // touches the local gate or any peer socket.
+    void set_broadcast_guard(BroadcastGuard guard) { broadcast_guard_ = std::move(guard); }
+
     // VoteTransport: disseminate this node's own ACCEPT vote.
     void broadcast(const lux::consensus::SignedVote& v) override {
+        if (broadcast_guard_ && !broadcast_guard_(v)) return;
         sink_(v);  // self-echo: the originator's own vote must reach its own gate
         const std::vector<std::uint8_t> payload = lux::consensus::zap::encode_vote(v);
         for (std::size_t i = 0; i < peers_.size();) {
@@ -289,6 +299,7 @@ private:
     }
 
     VoteSink sink_;
+    BroadcastGuard broadcast_guard_;
     std::map<std::uint8_t, Sink> sinks_;            // msg type → handler, for everything else
     std::map<std::uint8_t, SeatSink> seat_sinks_;   // msg type → handler told the sender
     std::map<std::uint8_t, SeatSink> raw_seat_sinks_;  // exact raw msg_type (flags preserved) → handler

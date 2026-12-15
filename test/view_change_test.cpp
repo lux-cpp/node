@@ -532,8 +532,8 @@ int main() {
         const Id   g = seats[0]->vm->last_accepted();
         const auto B = FakeVM::encode(1, g, now_ns(), 7);
         const auto C = FakeVM::encode(1, g, now_ns(), 8);
-        seats[0]->driver->offer(100, B);
-        for (std::uint32_t i = 1; i < kN; ++i) seats[i]->driver->offer(100, C);
+        seats[0]->driver->offer(0, B);
+        for (std::uint32_t i = 1; i < kN; ++i) seats[i]->driver->offer(0, C);
         g_dry.store(true);  // nobody builds a third block; B and C are the height
         std::atomic<bool> stop{false};
         run(seats, 1, stop);

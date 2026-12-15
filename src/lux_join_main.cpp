@@ -22,6 +22,7 @@
 
 #include "lux/node/peer.hpp"
 #include "lux/node/staking.hpp"
+#include "lux/node/vote_journal.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -128,6 +129,7 @@ int main(int argc, char** argv) {
     const auto profile = profile_of(network_id);
 
     auto id = lux::node::staking::Identity::open(staker_dir);
+    auto journal = lux::node::VoteJournal::open(staker_dir / "votes.journal");
     std::printf("lux-join lux-join/v0.1.0 (C++)\n");
     std::printf("  identity      %s\n", id.node_id_string().c_str());
     std::printf("  pq identity   %s\n",
@@ -168,6 +170,7 @@ int main(int argc, char** argv) {
             lux::node::peer::Frontier initial;
             std::copy(tip.begin(), tip.end(), initial.outer_id.begin());
             initial.height = 0;
+            peer.set_journal(&journal);
             peer.track(ballot, initial);
 
             backoff = std::chrono::milliseconds(500);  // a successful join resets the backoff
