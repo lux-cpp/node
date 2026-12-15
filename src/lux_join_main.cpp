@@ -24,6 +24,7 @@
 #include "lux/node/staking.hpp"
 #include "lux/node/vote_journal.hpp"
 
+#include <arpa/inet.h>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -66,9 +67,39 @@ bool parse_hex32(std::string s, std::array<std::uint8_t, 32>& out) {
 // The chain-wide security profile, taken from the same place luxd takes it:
 // the genesis pin for this network. luxfi/genesis (>= v1.16.27, commit 8dcc494)
 // pins profileID 1 (StrictPQ) across mainnet (1), testnet (2), devnet (3), and
-// local/localnet (1337).
+// local/localnet (1337). Custom unshipped devnet IDs default to Permissive
+// unless LUX_PROFILE=strict is set.
 lux::node::peer::Profile profile_of(std::uint32_t network_id) {
-    return lux::node::peer::profile_of(network_id);
+    using lux::node::peer::Profile;
+    if (const char* env = std::getenv("LUX_PROFILE")) {
+        if (std::strcmp(env, "strict") == 0 || std::strcmp(env, "strict-pq") == 0) return Profile::StrictPQ;
+        if (std::strcmp(env, "permissive") == 0) return Profile::Permissive;
+    }
+    if (network_id == 1 || network_id == 2 || network_id == 3 || network_id == 1337) {
+        return lux::node::peer::profile_of(network_id);
+    }
+    return Profile::Permissive;
+}
+
+std::array<std::uint8_t, 4> parse_ipv4_env(const char* name) {
+    std::array<std::uint8_t, 4> ip{127, 0, 0, 1};
+    if (const char* s = std::getenv(name); s && *s) {
+        in_addr addr{};
+        if (::inet_pton(AF_INET, s, &addr) == 1) {
+            std::memcpy(ip.data(), &addr, 4);
+        }
+    }
+    return ip;
+}
+
+lux::node::BindingPolicy binding_from_env() {
+    if (const char* s = std::getenv("LUX_VOTE_BINDING"); s && *s) {
+        if (std::strcmp(s, "executed") == 0) return lux::node::BindingPolicy::executed();
+        if (std::strcmp(s, "transport") == 0) return lux::node::BindingPolicy::transport();
+        std::fprintf(stderr, "lux-join: invalid LUX_VOTE_BINDING=%s (want transport|executed)\n", s);
+        std::exit(2);
+    }
+    return lux::node::BindingPolicy::transport();
 }
 
 bool split_host_port(const std::string& addr, std::string& host, std::uint16_t& port) {
@@ -82,13 +113,38 @@ bool split_host_port(const std::string& addr, std::string& host, std::uint16_t& 
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 3 && std::strcmp(argv[1], "--identity") == 0) {
+        auto id = lux::node::staking::Identity::open(argv[2]);
+        const auto pop = id.pop_sign(std::span<const std::uint8_t>(id.bls_pk().data(), 48));
+        std::printf("{\n"
+                    "  \"nodeID\": \"%s\",\n"
+                    "  \"pqNodeID\": \"%s\",\n"
+                    "  \"mldsaPublicKey\": \"0x%s\",\n"
+                    "  \"rewardAddress\": \"\",\n"
+                    "  \"delegationFee\": 20000,\n"
+                    "  \"signer\": {\n"
+                    "    \"publicKey\": \"0x%s\",\n"
+                    "    \"proofOfPossession\": \"0x%s\"\n"
+                    "  }\n"
+                    "}\n",
+                    id.node_id_string().c_str(),
+                    ("NodeID-" + lux::node::staking::cb58(id.mldsa().node_id())).c_str(),
+                    hex(id.mldsa().public_key()).c_str(),
+                    hex(std::span<const std::uint8_t>(id.bls_pk().data(), 48)).c_str(),
+                    hex(std::span<const std::uint8_t>(pop.data(), 96)).c_str());
+        return 0;
+    }
     if (argc != 5) {
         std::fprintf(stderr,
                      "lux-join — a Lux validator on a luxd network\n\n"
-                     "  lux-join <staking-host:port> <network-id> <chain-id-hex32> <tip-hex32>\n\n"
+                     "  lux-join <staking-host:port> <network-id> <chain-id-hex32> <tip-hex32>\n"
+                     "  lux-join --identity <dir>\n\n"
                      "Environment:\n"
                      "  LUX_STAKER_DIR       where this validator's keys live (default .lux-staker)\n"
+                     "  LUX_ADVERTISE_IP     IPv4 this validator claims       (default 127.0.0.1)\n"
                      "  LUX_ADVERTISE_PORT   the port this validator claims   (default 19999)\n"
+                     "  LUX_PROFILE          strict | permissive              (default by network-id)\n"
+                     "  LUX_VOTE_BINDING     transport | executed             (default transport)\n"
                      "  LUX_SET_ROOT         validator_set_root, hex32 (required)\n");
         return 2;
     }
@@ -121,6 +177,8 @@ int main(int argc, char** argv) {
     std::signal(SIGTERM, on_signal);
 
     const auto profile = profile_of(network_id);
+    const auto advertise_ip = parse_ipv4_env("LUX_ADVERTISE_IP");
+    const auto binding = binding_from_env();
 
     auto id = lux::node::staking::Identity::open(staker_dir);
     auto journal = lux::node::VoteJournal::open(staker_dir / "votes.journal");
@@ -130,11 +188,14 @@ int main(int argc, char** argv) {
                ("NodeID-" + lux::node::staking::cb58(id.mldsa().node_id())).c_str());
     std::printf("  profile       %s\n",
                lux::node::peer::requires_pq(profile) ? "strict-pq" : "permissive");
+    std::printf("  vote binding  %s\n",
+               binding.mode == lux::node::Binding::Executed ? "executed" : "transport");
     std::printf("  bls pubkey    0x%s\n", hex(std::span<const std::uint8_t>(id.bls_pk().data(), 48)).c_str());
     std::printf("  network       %u\n", network_id);
     std::printf("  chain id      0x%s\n", hex(std::span<const std::uint8_t>(chain_id.data(), 32)).c_str());
     std::printf("  staking addr  %s:%u\n", host.c_str(), staking_port);
-    std::printf("  advertise     %u\n", advertise_port);
+    std::printf("  advertise     %u.%u.%u.%u:%u\n", advertise_ip[0], advertise_ip[1],
+                advertise_ip[2], advertise_ip[3], advertise_port);
     std::fflush(stdout);
 
     std::chrono::milliseconds backoff{500};
@@ -145,22 +206,25 @@ int main(int argc, char** argv) {
             std::printf("lux-join: dialing %s:%u ...\n", host.c_str(), staking_port);
             std::fflush(stdout);
             auto peer = lux::node::peer::Peer::connect(host, staking_port, id, profile, network_id,
-                                                        advertise_port, std::chrono::milliseconds(15000));
+                                                        advertise_port, std::chrono::milliseconds(15000),
+                                                        advertise_ip);
             std::printf("lux-join: TLS 1.3 (X25519MLKEM768) session established\n");
             if (const auto& pq_peer = peer.peer_node_id(); pq_peer)
-                std::printf("lux-join: PQ handshake complete — peer is %s, this node is %s\n",
+                std::printf("lux-join: PQ handshake V2 complete — peer is %s, this node is %s\n",
                            ("NodeID-" + lux::node::staking::cb58(*pq_peer)).c_str(),
                            ("NodeID-" + lux::node::staking::cb58(peer.node_id())).c_str());
             std::fflush(stdout);
 
             peer.join(std::chrono::milliseconds(15000));
             std::printf("lux-join: HANDSHAKE ACCEPTED — %s is a peer of luxd at %s:%u\n",
-                       id.node_id_string().c_str(), host.c_str(), staking_port);
+                       ("NodeID-" + lux::node::staking::cb58(peer.node_id())).c_str(),
+                       host.c_str(), staking_port);
             std::fflush(stdout);
 
             lux::node::peer::Ballot ballot;
             std::copy(chain_id.begin(), chain_id.end(), ballot.chain_id.begin());
             std::copy(set_root.begin(), set_root.end(), ballot.validator_set_root.begin());
+            ballot.binding = binding;
             lux::node::peer::Frontier initial;
             std::copy(tip.begin(), tip.end(), initial.outer_id.begin());
             initial.height = 0;

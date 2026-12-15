@@ -30,7 +30,9 @@
 #include <chrono>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
+#include <vector>
 
 namespace lux::node::peer {
 
@@ -98,7 +100,27 @@ public:
     // to forbid.
     static Peer connect(const std::string& host, std::uint16_t port, const staking::Identity& id,
                         Profile profile, std::uint32_t network_id, std::uint16_t advertise_port,
-                        std::chrono::milliseconds timeout);
+                        std::chrono::milliseconds timeout,
+                        std::array<std::uint8_t, 4> advertise_ip = {127, 0, 0, 1});
+
+    // Return the unsigned ZAP message prefix of a proposervm container.
+    // Per Go vms/proposervm/block/block.go:142 (blockwire.go:110), signed
+    // post-fork blocks append sigBytes after the unsigned ZAP message whose
+    // length sits at container[12..16] (LE u32); both outer block ID and inner
+    // EVM block live strictly inside container[..n].
+    [[nodiscard]] static std::span<const std::uint8_t> unsigned_prefix(
+        std::span<const std::uint8_t> container) noexcept;
+
+    // Extract inner EVM block header fields from a Go proposervm ZAP container
+    // carrying an RLP-encoded EVM block [header, txs, uncles] (or raw header).
+    struct InnerHeader {
+        Id            canonical_id{};
+        Id            parent_canonical_id{};
+        Id            state_root{};
+        std::uint64_t height = 0;
+    };
+    [[nodiscard]] static std::optional<InnerHeader> parse_inner_header(
+        std::span<const std::uint8_t> container);
 
     // Send this side's Handshake, then service frames until `finishedHandshake`
     // is true on BOTH sides: luxd's Handshake answered with our PeerList
@@ -151,9 +173,9 @@ public:
 
 private:
     Peer(peer_tls::Connection conn, const staking::Identity& id, std::uint32_t network_id,
-        std::uint16_t advertise_port)
+         std::uint16_t advertise_port, std::array<std::uint8_t, 4> advertise_ip)
         : conn_(std::move(conn)), id_(&id), network_id_(network_id), advertise_port_(advertise_port),
-          node_id_(id.node_id()) {}
+          advertise_ip_(advertise_ip), node_id_(id.node_id()) {}
 
     // The PQ handshake over this link, and the identity adoption that
     // follows it. Called by `connect` alone.
@@ -163,21 +185,33 @@ private:
     void send_peer_list();
     void send_pong();
     void read_frame_dispatch(std::chrono::milliseconds deadline);
+    void dispatch_frame(std::span<const std::uint8_t> body);
     void handle_push_query(std::span<const std::uint8_t> body);
+    void handle_get_accepted_frontier(std::span<const std::uint8_t> body);
+    void handle_get_accepted(std::span<const std::uint8_t> body);
+    void handle_gossip(std::span<const std::uint8_t> body);
+    void remember_pending(const Id& outer_id, std::uint64_t height);
+    void follow_certified(const Id& outer_id);
     void cast_vote(const Id& outer_id, const Id& canonical_id, const Id& parent_canonical_id,
                    const Id& state_root, std::uint64_t height);
 
-    peer_tls::Connection      conn_;
-    const staking::Identity*  id_;
-    std::uint32_t             network_id_;
-    std::uint16_t             advertise_port_;
-    bool                      accepted_          = false;  // OUR finishedHandshake
-    bool                      sent_peer_list_    = false;  // answered luxd's Handshake yet
-    std::optional<Ballot>     ballot_;
-    std::optional<Frontier>   frontier_;
-    VoteJournal*              journal_           = nullptr;
-    std::uint64_t             votes_cast_        = 0;
-    std::uint64_t             votes_refused_     = 0;
+    peer_tls::Connection        conn_;
+    const staking::Identity*    id_;
+    std::uint32_t               network_id_;
+    std::uint16_t               advertise_port_;
+    std::array<std::uint8_t, 4> advertise_ip_{127, 0, 0, 1};
+    bool                        accepted_          = false;  // OUR finishedHandshake
+    bool                        sent_peer_list_    = false;  // answered luxd's Handshake yet
+    std::optional<Ballot>       ballot_;
+    std::optional<Frontier>     frontier_;
+    struct PendingBlock {
+        Id            outer_id{};
+        std::uint64_t height = 0;
+    };
+    std::vector<PendingBlock>   pending_;
+    VoteJournal*                journal_           = nullptr;
+    std::uint64_t               votes_cast_        = 0;
+    std::uint64_t               votes_refused_     = 0;
     std::array<std::uint8_t, 20>                node_id_{};
     std::optional<std::array<std::uint8_t, 20>> peer_node_id_;
 };

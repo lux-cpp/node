@@ -146,12 +146,14 @@ void Connection::read_exact(std::span<std::uint8_t> out, std::chrono::millisecon
             if (got == 0) throw Quiet{};
             throw Desync{};
         }
-        const auto left_ms =
-            std::chrono::duration_cast<std::chrono::milliseconds>(until - now).count();
-        pollfd pfd{fd_, POLLIN, 0};
-        const int pr = ::poll(&pfd, 1, int(left_ms));
-        if (pr < 0) throw Desync{};
-        if (pr == 0) { if (got == 0) throw Quiet{}; throw Desync{}; }
+        if (SSL_pending(ssl) == 0) {
+            const auto left_ms =
+                std::chrono::duration_cast<std::chrono::milliseconds>(until - now).count();
+            pollfd pfd{fd_, POLLIN, 0};
+            const int pr = ::poll(&pfd, 1, int(left_ms));
+            if (pr < 0) throw Desync{};
+            if (pr == 0) { if (got == 0) throw Quiet{}; throw Desync{}; }
+        }
 
         const int n = SSL_read(ssl, out.data() + got, int(out.size() - got));
         if (n > 0) { got += std::size_t(n); continue; }
