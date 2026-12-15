@@ -45,11 +45,6 @@
 #include <sys/time.h>
 #include <unistd.h>
 
-// The C ABI, from the header cgo generates beside the archive. Transcribing it
-// by hand is what put the message before the context in two files at once —
-// C linkage, so the wrong order links and the library simply answers -2.
-#include <libluxcrypto.h>
-
 namespace pq = lux::node::pq;
 
 namespace {
@@ -156,14 +151,9 @@ struct Responder {
     bool                         corrupt_signature = false;
 
     Responder() {
-        pk.resize(std::size_t(mldsa65_pk_size()));
-        sk.resize(std::size_t(mldsa65_sk_size()));
-        int pkl = int(pk.size()), skl = int(sk.size());
-        if (mldsa65_keypair(reinterpret_cast<char*>(pk.data()), &pkl,
-                            reinterpret_cast<char*>(sk.data()), &skl) != 0)
-            throw std::runtime_error("mldsa65_keypair failed");
-        pk.resize(std::size_t(pkl));
-        sk.resize(std::size_t(skl));
+        const auto id = pq::Identity::make();
+        pk            = id.public_key();
+        sk            = id.secret_key();
     }
 
     void serve(int fd) {
@@ -186,31 +176,14 @@ struct Responder {
         const std::size_t prefix_len = at;  // transcriptPrefix ends where Sig begins
         const auto init_sig = take();
 
-        {
-            static constexpr std::string_view kCtx = "NODE_PQ_HANDSHAKE_V1/initiator";
-            init_signature_ok =
-                mldsa65_verify_ctx(reinterpret_cast<char*>(const_cast<std::uint8_t*>(init_mldsa_pub.data())),
-                                   int(init_mldsa_pub.size()),
-                                   reinterpret_cast<char*>(const_cast<std::uint8_t*>(init.data())),
-                                   int(prefix_len),
-                                   const_cast<char*>(kCtx.data()), int(kCtx.size()),
-                                   reinterpret_cast<char*>(const_cast<std::uint8_t*>(init_sig.data())),
-                                   int(init_sig.size())) == 0;
-        }
+        init_signature_ok = pq::verify(
+            init_mldsa_pub, pq::kContextInitiator,
+            std::span<const std::uint8_t>(init.data(), prefix_len), init_sig);
 
-        // static_cast, not a functional cast: `vector<T> v(size_t(f()))`
-        // declares a function. The production file carried three of these
-        // for as long as nothing compiled it.
-        std::vector<std::uint8_t>    ct(static_cast<std::size_t>(mlkem768_ct_size()));
-        std::array<std::uint8_t, 32> shared{};
-        {
-            int ctl = int(ct.size()), ssl = int(shared.size());
-            if (mlkem768_encapsulate(reinterpret_cast<char*>(const_cast<std::uint8_t*>(init_kem_pub.data())),
-                                     int(init_kem_pub.size()), reinterpret_cast<char*>(ct.data()), &ctl,
-                                     reinterpret_cast<char*>(shared.data()), &ssl) != 0)
-                throw std::runtime_error("mlkem768_encapsulate failed");
-            ct.resize(std::size_t(ctl));
-        }
+        const auto encap = pq::kem_encapsulate(init_kem_pub);
+        if (!encap) throw std::runtime_error("mlkem768_encapsulate failed");
+        const auto& ct     = encap->ciphertext;
+        const auto& shared = encap->shared_secret;
 
         auto node_id = pq::derive_node_id(pk);
         if (lie_about_node_id) node_id[0] ^= 0xFF;
@@ -227,22 +200,10 @@ struct Responder {
         std::vector<std::uint8_t> signed_over = init;
         signed_over.insert(signed_over.end(), fields.begin(), fields.end());
 
-        std::vector<std::uint8_t> sig(static_cast<std::size_t>(mldsa65_sig_size()));
-        {
-            static constexpr std::string_view kCtx = "NODE_PQ_HANDSHAKE_V1/responder";
-            int sig_len = int(sig.size());
-            if (mldsa65_sign_ctx(reinterpret_cast<char*>(sk.data()), int(sk.size()),
-                                 reinterpret_cast<char*>(signed_over.data()), int(signed_over.size()),
-                                 const_cast<char*>(kCtx.data()), int(kCtx.size()),
-                                 reinterpret_cast<char*>(sig.data()), &sig_len) != 0) {
-                // SAY SO. A responder that throws here closes its socket, and
-                // the initiator reports "recv failed or peer hung up" — which
-                // every refusal case below then passes on, for the wrong
-                // reason. This has masked a broken signer twice.
-                failed = "mldsa65_sign_ctx failed (the argument order, again?)";
-                throw std::runtime_error(failed);
-            }
-            sig.resize(std::size_t(sig_len));
+        std::vector<std::uint8_t> sig = pq::sign(sk, pq::kContextResponder, signed_over);
+        if (sig.empty()) {
+            failed = "pq::sign (responder) failed";
+            throw std::runtime_error(failed);
         }
         if (corrupt_signature) sig[0] ^= 0x01;
 

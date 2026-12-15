@@ -171,23 +171,36 @@ set(CEVM_TESTING      OFF CACHE BOOL "" FORCE)
 add_subdirectory("${CEVM_DIR}" cevm-build EXCLUDE_FROM_ALL)
 
 # ── node — the NEW host library (the only compiled unit; the rest is header-only)
-# libluxcrypto — the ML-DSA-65 and ML-KEM-768 the post-quantum handshake signs
-# and encapsulates with. It is a Go build output, `make dist` in luxfi/crypto,
-# and it is found the way the other reused trees are rather than named.
-find_checkout(_luxcrypto "libluxcrypto.a"
-  "${CMAKE_SOURCE_DIR}/../../lux/crypto/dist"
-  "${CMAKE_SOURCE_DIR}/../lux/crypto/dist"
-  "$ENV{LUX_LIB_DIR}")
-if(_luxcrypto)
-  message(STATUS "node: luxcrypto   = ${_luxcrypto}")
-  add_library(luxcrypto STATIC IMPORTED)
-  set_target_properties(luxcrypto PROPERTIES
-    IMPORTED_LOCATION "${_luxcrypto}/libluxcrypto.a"
-    INTERFACE_INCLUDE_DIRECTORIES "${_luxcrypto}")
+# Post-quantum ML-DSA-65 + ML-KEM-768 backend:
+#   ON  (default): pure C/C++ via AWS-LC's formally verified mldsa-native /
+#                  mlkem-native already linked in awslc_crypto — zero Go runtime,
+#                  zero libluxcrypto.a c-archive dependency.
+#   OFF (legacy):  Go c-archive libluxcrypto.a (`make dist` in luxfi/crypto).
+option(LUX_NODE_NATIVE_PQ "Use native AWS-LC ML-DSA-65 + ML-KEM-768 instead of Go libluxcrypto.a" ON)
+if(LUX_NODE_NATIVE_PQ)
+  if(NOT EXISTS "${AWSLC_SRC}/crypto/fipsmodule/ml_dsa/ml_dsa.h" OR
+     NOT EXISTS "${AWSLC_SRC}/crypto/fipsmodule/ml_kem/ml_kem.h")
+    message(FATAL_ERROR
+      "node: LUX_NODE_NATIVE_PQ=ON requires AWS-LC with ML-DSA-65 and ML-KEM-768 "
+      "headers under ${AWSLC_SRC}/crypto/fipsmodule/{ml_dsa,ml_kem}.")
+  endif()
+  message(STATUS "node: pq backend  = AWS-LC native C/C++ (ML-DSA-65 + ML-KEM-768, no Go archive)")
 else()
-  message(FATAL_ERROR
-    "node: no libluxcrypto.a. Build it with `make dist` in luxfi/crypto, or set "
-    "LUX_LIB_DIR to the directory holding it.")
+  find_checkout(_luxcrypto "libluxcrypto.a"
+    "${CMAKE_SOURCE_DIR}/../../lux/crypto/dist"
+    "${CMAKE_SOURCE_DIR}/../lux/crypto/dist"
+    "$ENV{LUX_LIB_DIR}")
+  if(_luxcrypto)
+    message(STATUS "node: pq backend  = libluxcrypto.a (${_luxcrypto})")
+    add_library(luxcrypto STATIC IMPORTED)
+    set_target_properties(luxcrypto PROPERTIES
+      IMPORTED_LOCATION "${_luxcrypto}/libluxcrypto.a"
+      INTERFACE_INCLUDE_DIRECTORIES "${_luxcrypto}")
+  else()
+    message(FATAL_ERROR
+      "node: no libluxcrypto.a. Build it with `make dist` in luxfi/crypto, set "
+      "LUX_LIB_DIR, or configure with -DLUX_NODE_NATIVE_PQ=ON (default).")
+  endif()
 endif()
 
 add_library(node STATIC
@@ -204,22 +217,30 @@ add_library(node STATIC
     src/plugin.cpp        # a chain in another process, over ZAP
     src/signer.cpp        # this validator's own name and voting key
     src/kms.cpp           # ...or the same keys, read from the key service
-    src/staking.cpp        # a luxd peer's identity: P-256 cert + NodeID + BLS + ML-DSA
-    src/peer_tls.cpp       # TLS 1.3 + X25519MLKEM768, over AWS-LC
-    src/keccak.cpp         # SHAKE256/cSHAKE256 and the SP 800-185 encodings under them
-    src/pq_handshake.cpp   # ML-DSA-65 identity + ML-KEM-768 session, the strict-PQ link
-    src/peer.cpp)          # the p2p Handshake/PushQuery/vote path to a live luxd
+    src/staking.cpp       # a luxd peer's identity: P-256 cert + NodeID + BLS + ML-DSA
+    src/peer_tls.cpp      # TLS 1.3 + X25519MLKEM768, over AWS-LC
+    src/keccak.cpp        # SHAKE256/cSHAKE256 and the SP 800-185 encodings under them
+    src/pq_handshake.cpp  # ML-DSA-65 identity + ML-KEM-768 session, the strict-PQ link
+    src/peer.cpp)         # the p2p Handshake/PushQuery/vote path to a live luxd
 target_include_directories(node PUBLIC include "${ZAP_DIR}")
-target_link_libraries(node PUBLIC consensus Threads::Threads awslc_ssl luxcrypto)
-# A Go archive brings its own runtime, which wants the platform frameworks it
-# calls into. Whole-archive so the runtime's initializer survives dead-strip:
-# nothing in C++ calls it, and a linker that keeps only what is called drops it.
-if(APPLE)
-  target_link_libraries(node PUBLIC
-    "-Wl,-force_load,${_luxcrypto}/libluxcrypto.a"
-    "-framework CoreFoundation" "-framework Security" resolv)
+target_link_libraries(node PUBLIC consensus Threads::Threads awslc_ssl)
+if(LUX_NODE_NATIVE_PQ)
+  target_compile_definitions(node PUBLIC LUX_NODE_NATIVE_PQ=1)
+  target_include_directories(node PRIVATE
+    "${AWSLC_SRC}/crypto/fipsmodule/ml_dsa"
+    "${AWSLC_SRC}/crypto/fipsmodule/ml_kem")
 else()
-  target_link_libraries(node PUBLIC -Wl,--whole-archive luxcrypto -Wl,--no-whole-archive)
+  target_link_libraries(node PUBLIC luxcrypto)
+  # A Go archive brings its own runtime, which wants the platform frameworks it
+  # calls into. Whole-archive so the runtime's initializer survives dead-strip:
+  # nothing in C++ calls it, and a linker that keeps only what is called drops it.
+  if(APPLE)
+    target_link_libraries(node PUBLIC
+      "-Wl,-force_load,${_luxcrypto}/libluxcrypto.a"
+      "-framework CoreFoundation" "-framework Security" resolv)
+  else()
+    target_link_libraries(node PUBLIC -Wl,--whole-archive luxcrypto -Wl,--no-whole-archive)
+  endif()
 endif()
 # evm-state carries the StateDB, process_block and the Merkle-Patricia-Trie; evm
 # is the interpreter behind evmc_create_cevm. lux::crypto-secp256k1 is what
@@ -274,7 +295,7 @@ target_compile_options(lux-join PRIVATE -Wall -Wextra)
 #                   and driven through a height over ZAP
 enable_testing()
 
-set(NODE_TESTS frame_reader wire_vector mesh_transport mesh_formation node_cluster node_liveness view_change boot_floor hostile_decode set_root committee chain_route archive_proxy pq_handshake pq_vector run engine kms)
+set(NODE_TESTS frame_reader wire_vector mesh_transport mesh_formation node_cluster node_liveness view_change boot_floor hostile_decode set_root committee chain_route env_registry archive_proxy pq_handshake pq_vector run engine kms)
 foreach(_t ${NODE_TESTS})
     add_executable(${_t}_test test/${_t}_test.cpp)
     target_link_libraries(${_t}_test PRIVATE node)

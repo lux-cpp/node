@@ -138,6 +138,52 @@ std::string hex(std::span<const std::uint8_t> b) {
     return s;
 }
 
+std::string lower_str(std::string_view s) {
+    std::string out(s);
+    for (char& c : out) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return out;
+}
+
+std::string spec_network_name(const Spec& s) {
+    if (!s.network_name.empty()) return lower_str(s.network_name);
+    return lower_str(network_of(s.chain).name);
+}
+
+std::string spec_environment_name(const Spec& s) {
+    if (!s.environment.empty()) return lower_str(s.environment);
+    return lower_str(s.name);
+}
+
+void print_usage(FILE* out, const char* prog) {
+    std::fprintf(
+        out,
+        "usage: %s [--network <lux|hanzo|zoo|SPEC>] [--environment <mainnet|testnet|devnet>]\n"
+        "             [--genesis-file PATH] --committee FILE --peers a:p,b:p,... [--data DIR]\n"
+        "             [--rpc-port R] [--rpc-host H] [--mesh-host H] [--deadline-ms D]\n"
+        "             [--blocks B] [--archive-rpc URL] [--import-chain-data PATH] [--vm PATH]\n"
+        "             [--staking-kms-endpoint URL --staking-kms-secret-path PATH\n"
+        "              --staking-kms-credentials-file FILE [--staking-kms-iam-endpoint URL]\n"
+        "              [--staking-kms-env ENV]]\n"
+        "       %s [--network <lux|hanzo|zoo|SPEC>] [--environment <mainnet|testnet|devnet>]\n"
+        "             [--genesis-file PATH] --data DIR --publish\n"
+        "       %s --help\n"
+        "\n"
+        "Canonical 9-environment registry (--network x --environment):\n"
+        "  lux   : mainnet (1/96369),  testnet (2/96368),  devnet (3/96367)\n"
+        "  hanzo : mainnet (1/36963),  testnet (2/36962),  devnet (3/36964)\n"
+        "  zoo   : mainnet (1/200200), testnet (2/200201), devnet (3/200202)\n"
+        "\n"
+        "--committee names the validators of this network, one published line each;\n"
+        "--publish makes a line for it. --peers gives every validator's mesh address\n"
+        "in committee order, and the entry at this node's own seat is where it listens;\n"
+        "--mesh-host is the address it binds (127.0.0.1; 0.0.0.0 in a pod).\n"
+        "--genesis-file loads a chain genesis JSON (required for environments without\n"
+        "a built-in genesis; its config.chainId must match the selected environment).\n"
+        "--staking-kms-* reads the validator's keys from the key service, holds them in\n"
+        "memory, and never writes them: any failure to get them is a refusal to start.\n",
+        prog, prog, prog);
+}
+
 // A daemon stops when it is asked to, and finishes the height it is in. The
 // handler does nothing but set this — everything that must be torn down is torn
 // down on the way out of main, on the main thread.
@@ -150,24 +196,124 @@ int run(std::span<const Spec> specs, int argc, char** argv) {
     const char* prog = (argc > 0 && argv[0]) ? argv[0] : "node";
     if (const char* slash = std::strrchr(prog, '/')) prog = slash + 1;
 
-    // The network, by name. None named is the first spec; a name no spec has is
-    // refused rather than rounded to one, because a node that fell back to a
-    // network on a typo would join the wrong one and look like it had started.
+    if (has_flag(argc, argv, "--help") || has_flag(argc, argv, "-h")) {
+        print_usage(stdout, prog);
+        return 0;
+    }
+
+    // The network and environment. None named is the first spec; a name or
+    // (network, environment) pair that matches neither a built-in spec nor the
+    // canonical 9-environment registry is refused rather than rounded to one.
     if (specs.empty()) {
         std::fprintf(stderr, "%s: no network to run\n", prog);
         return 2;
     }
-    const std::string wanted = arg_str(argc, argv, "--network", specs.front().name);
-    const Spec*       spec   = nullptr;
-    for (const auto& s : specs)
-        if (s.name == wanted) spec = &s;
-    if (spec == nullptr) {
-        std::string names;
-        for (const auto& s : specs) names += (names.empty() ? "" : ", ") + s.name;
-        std::fprintf(stderr, "%s: no network %s; this daemon runs %s\n", prog, wanted.c_str(),
-                     names.c_str());
+    const bool        has_net = has_flag(argc, argv, "--network");
+    const bool        has_env = has_flag(argc, argv, "--environment");
+    const std::string net_arg = arg_str(argc, argv, "--network", "");
+    const std::string env_arg = arg_str(argc, argv, "--environment", "");
+
+    Spec resolved;
+    bool found_spec = false;
+    if (!has_net && !has_env) {
+        resolved   = specs.front();
+        found_spec = true;
+    } else if (has_env) {
+        const std::string target_net =
+            has_net ? lower_str(net_arg) : spec_network_name(specs.front());
+        const std::string target_env = lower_str(env_arg);
+        for (const auto& s : specs) {
+            if (spec_network_name(s) == target_net && spec_environment_name(s) == target_env) {
+                resolved   = s;
+                found_spec = true;
+                break;
+            }
+        }
+        if (!found_spec) {
+            if (const auto reg = find_environment(target_net, target_env)) {
+                resolved = Spec{
+                    .name         = reg->network + "-" + reg->environment,
+                    .client       = specs.front().client,
+                    .endpoint     = reg->endpoint,
+                    .network      = reg->network_id,
+                    .chain        = reg->evm_chain_id,
+                    .genesis      = {},
+                    .vm           = specs.front().vm,
+                    .network_name = reg->network,
+                    .environment  = reg->environment,
+                };
+                found_spec = true;
+            }
+        }
+        if (!found_spec) {
+            std::fprintf(stderr,
+                         "%s: unknown network/environment %s/%s; expected "
+                         "--network <lux|hanzo|zoo> --environment <mainnet|testnet|devnet>\n",
+                         prog, target_net.c_str(), target_env.c_str());
+            return 2;
+        }
+    } else {
+        // Legacy single-flag `--network NAME` matches built-in spec names first,
+        // then canonical network brands (defaulting to mainnet).
+        for (const auto& s : specs) {
+            if (s.name == net_arg) {
+                resolved   = s;
+                found_spec = true;
+                break;
+            }
+        }
+        if (!found_spec && is_canonical_network(net_arg)) {
+            const std::string target_net = lower_str(net_arg);
+            for (const auto& s : specs) {
+                if (spec_network_name(s) == target_net &&
+                    spec_environment_name(s) == "mainnet") {
+                    resolved   = s;
+                    found_spec = true;
+                    break;
+                }
+            }
+            if (!found_spec) {
+                if (const auto reg = find_environment(target_net, "mainnet")) {
+                    resolved = Spec{
+                        .name         = reg->network + "-" + reg->environment,
+                        .client       = specs.front().client,
+                        .endpoint     = reg->endpoint,
+                        .network      = reg->network_id,
+                        .chain        = reg->evm_chain_id,
+                        .genesis      = {},
+                        .vm           = specs.front().vm,
+                        .network_name = reg->network,
+                        .environment  = reg->environment,
+                    };
+                    found_spec = true;
+                }
+            }
+        }
+        if (!found_spec) {
+            std::string names;
+            for (const auto& s : specs) names += (names.empty() ? "" : ", ") + s.name;
+            std::fprintf(stderr, "%s: no network %s; this daemon runs %s (or lux/hanzo/zoo)\n",
+                         prog, net_arg.c_str(), names.c_str());
+            return 2;
+        }
+    }
+
+    const std::string genesis_file = arg_str(argc, argv, "--genesis-file", "");
+    if (!genesis_file.empty()) {
+        try {
+            resolved.genesis = read_file(genesis_file);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "%s: --genesis-file: %s\n", prog, e.what());
+            return 2;
+        }
+    }
+    if (resolved.genesis.empty()) {
+        std::fprintf(stderr, "%s: %s has no built-in genesis; pass --genesis-file PATH\n", prog,
+                     resolved.name.c_str());
         return 2;
     }
+
+    const Spec*        spec           = &resolved;
     const std::string& client_version = spec->client;
 
     // A spec's genesis names its own chain. One that named another would start
@@ -202,23 +348,7 @@ int run(std::span<const Spec> specs, int argc, char** argv) {
     const std::string committee_path = arg_str(argc, argv, "--committee", "");
     const std::string peer_list      = arg_str(argc, argv, "--peers", "");
     if (!publish && (committee_path.empty() || peer_list.empty())) {
-        std::fprintf(stderr,
-                     "usage: %s [--network NAME] --committee FILE --peers a:p,b:p,... [--data DIR]\n"
-                     "             [--rpc-port R] [--rpc-host H] [--mesh-host H] [--deadline-ms D]\n"
-                     "             [--blocks B] [--archive-rpc URL] [--import-chain-data PATH] [--vm PATH]\n"
-                     "             [--staking-kms-endpoint URL --staking-kms-secret-path PATH\n"
-                     "              --staking-kms-credentials-file FILE [--staking-kms-iam-endpoint URL]\n"
-                     "              [--staking-kms-env ENV]]\n"
-                     "       %s [--network NAME] --data DIR --publish\n"
-                     "\n"
-                     "--committee names the validators of this network, one published line each;\n"
-                     "--publish makes a line for it. --peers gives every validator's mesh address\n"
-                     "in committee order, and the entry at this node's own seat is where it listens;\n"
-                     "--mesh-host is the address it binds (127.0.0.1; 0.0.0.0 in a pod).\n"
-                     "A validator is named for a chain, so --network decides who the file names.\n"
-                     "--staking-kms-* reads the validator's keys from the key service, holds them in\n"
-                     "memory, and never writes them: any failure to get them is a refusal to start.\n",
-                     prog, prog);
+        print_usage(stderr, prog);
         return 2;
     }
 
@@ -433,8 +563,13 @@ int run(std::span<const Spec> specs, int argc, char** argv) {
                 hex(chain_id).c_str());
     std::printf("node %ld: validator %s, seat %ld of %ld in %s\n", index,
                 hex(me.node()).c_str(), index, n, committee_path.c_str());
-    std::printf("node %ld: consensus %s:%u  chain %s (eth chainId %llu, network %u)\n", index,
-                mesh_host.c_str(), port, self.c_str(), static_cast<unsigned long long>(eth), spec->network);
+    const std::string eff_net_name = spec_network_name(*spec);
+    const std::string eff_env_name = spec_environment_name(*spec);
+    const std::string domain_str   = make_signing_domain(
+        eff_net_name.empty() ? self : eff_net_name, eff_env_name, spec->network, eth);
+    std::printf("node %ld: consensus %s:%u  chain %s (eth chainId %llu, network %u, domain %s)\n",
+                index, mesh_host.c_str(), port, self.c_str(), static_cast<unsigned long long>(eth),
+                spec->network, domain_str.c_str());
     std::printf("node %ld: vm %s %s, tip %s at height %llu\n", index, vm.c_str(),
                 chain.version().c_str(), hex(chain.last_accepted()).c_str(),
                 static_cast<unsigned long long>(chain.last_accepted_height()));
