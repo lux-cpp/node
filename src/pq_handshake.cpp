@@ -12,7 +12,11 @@
 #include <fstream>
 #include <stdexcept>
 
-#ifdef LUX_NODE_NATIVE_PQ
+#if defined(LUX_NODE_PQ_LUXCPP_CRYPTO)
+// Pure C/C++ FIPS 204 ML-DSA-65 + FIPS 203 ML-KEM-768 via luxcpp/crypto's
+// native PQClean C ABI (zero Go runtime archive).
+#include <lux/crypto/pq_cabi.h>
+#elif defined(LUX_NODE_NATIVE_PQ)
 // Pure C/C++ FIPS 204 ML-DSA-65 + FIPS 203 ML-KEM-768 via AWS-LC's formally
 // verified mldsa-native / mlkem-native implementations (already linked for
 // TLS 1.3 X25519MLKEM768). Eliminates the Go c-archive (libluxcrypto.a) and
@@ -21,7 +25,7 @@
 #include <ml_kem.h>
 #include <openssl/mem.h>
 #else
-// Legacy Go c-archive fallback (-DLUX_NODE_NATIVE_PQ=OFF).
+// Legacy Go c-archive fallback (-DLUX_NODE_PQ_BACKEND=GO_LIBLUXCRYPTO).
 #include <libluxcrypto.h>
 #endif
 
@@ -174,6 +178,13 @@ std::optional<KemEncapsulation> kem_encapsulate(std::span<const std::uint8_t> pe
     out.ciphertext.resize(std::size_t(ctl));
     return out;
 #endif
+}
+
+std::optional<std::array<std::uint8_t, 32>> kem_decapsulate(
+    std::span<const std::uint8_t> kem_sk, std::span<const std::uint8_t> ciphertext) {
+    std::array<std::uint8_t, 32> ss{};
+    if (!kem_decapsulate_impl(kem_sk, ciphertext, ss)) return std::nullopt;
+    return ss;
 }
 
 namespace {
