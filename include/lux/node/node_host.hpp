@@ -34,9 +34,11 @@
 #include "lux/consensus/node.hpp"
 #include "lux/node/mesh.hpp"
 #include "lux/node/mesh_vote_transport.hpp"
+#include "lux/node/vote_journal.hpp"
 
 #include <array>
 #include <cstdint>
+#include <filesystem>
 #include <map>
 #include <memory>
 #include <optional>
@@ -73,6 +75,14 @@ struct HostConfig {
     // Go seeds the same floor from vm.LastAccepted at Start, so a chain reads it
     // from its last accepted block's height.
     std::uint64_t                              accepted = 0;
+
+    // Optional path to this validator's durable, fsync-backed anti-equivocation
+    // vote journal (e.g. <chain-data-dir>/votes.journal). When set, Node2Host
+    // opens and exclusively locks it on construction, seeds the decided frontier
+    // from max(accepted, journal.finalized_through()), persists every vote
+    // (write + fsync + directory fsync) BEFORE emitting it on the wire, and
+    // durably advances the high-water mark on accept()/finalized().
+    std::filesystem::path                      vote_journal;
 };
 
 class Node2Host {
@@ -105,10 +115,7 @@ public:
     // own round, and a follower that parses quickly votes while its neighbours
     // are still reading. Both were losing real votes, which showed up as a
     // proposer that could not certify the block it had just made.
-    void submit(const lux::consensus::VotePosition& pos) {
-        node_->submit(pos);
-        replay();
-    }
+    void submit(const lux::consensus::VotePosition& pos);
 
     // One liveness round for `block`, driven by the committee this node can reach
     // RIGHT NOW — itself plus its live peers. Say plainly what this is: node has
@@ -117,10 +124,7 @@ public:
     // of the set, and stops the moment it cannot; it never votes on a set it
     // cannot reach. When photon sampling lands it replaces exactly this one
     // expression, and nothing above it changes.
-    lux::consensus::Decision round(const lux::consensus::BlockId& block) {
-        const auto reachable = static_cast<std::uint32_t>(tx_->peer_count() + 1);
-        return node_->poll(block, reachable, reachable);
-    }
+    lux::consensus::Decision round(const lux::consensus::BlockId& block);
 
     // Drain inbound frames from every peer: votes into the gate, everything else
     // to whatever handler was registered for its type. Returns votes delivered.
@@ -142,8 +146,10 @@ public:
     }
 
     // A height this node took from its peers rather than deciding: mark it
-    // decided, so this node can never sign a sibling of it.
-    void finalized(std::uint64_t height) { node_->mark_finalized_through(height); }
+    // decided and durably advance the vote journal's high-water mark, so this
+    // node can never sign a sibling of it even across a crash or restart.
+    // Returns false if a configured durable journal failed to persist.
+    bool finalized(std::uint64_t height);
 
     // Send one framed payload to every peer.
     void gossip(std::uint8_t type, const std::vector<std::uint8_t>& payload) {
@@ -168,9 +174,11 @@ public:
     // as HostConfig::accepted. This call moves the IN-MEMORY frontier only.
     std::optional<lux::consensus::QuorumCert> accept(const lux::consensus::VotePosition& pos);
 
-    std::uint32_t index()      const noexcept { return cfg_.index; }
-    std::uint16_t port()       const noexcept { return mesh_.port(); }
-    std::size_t   peer_count() const noexcept { return tx_->peer_count(); }
+    std::uint32_t index()         const noexcept { return cfg_.index; }
+    std::uint16_t port()          const noexcept { return mesh_.port(); }
+    std::size_t   peer_count()    const noexcept { return tx_->peer_count(); }
+    const VoteJournal* vote_journal() const noexcept { return journal_.get(); }
+    std::uint64_t votes_refused() const noexcept { return votes_refused_; }
 
 private:
     // Deliver one inbound vote, holding on to it if it names a block this node
@@ -178,14 +186,21 @@ private:
     // peer-controlled allocation.
     void deliver(const lux::consensus::SignedVote& v);
     void replay();
+    bool guard_broadcast(const lux::consensus::SignedVote& v);
+    void prune_submitted(std::uint64_t height);
 
     HostConfig                             cfg_;
     // Declaration order is the construction order, and it is load-bearing: the
-    // transport must outlive the Mesh that hands it sockets, and both must outlive
-    // the Node that votes over them.
+    // journal must outlive the transport guard that borrows it, the transport
+    // must outlive the Mesh that hands it sockets, and both must outlive the
+    // Party that votes over them.
+    std::unique_ptr<VoteJournal>            journal_;
     std::unique_ptr<MeshVoteTransport>      tx_;
     Mesh                                    mesh_;
     std::unique_ptr<lux::consensus::Party>  node_;
+
+    std::map<lux::consensus::BlockId, lux::consensus::VotePosition> submitted_;
+    std::uint64_t                                                   votes_refused_ = 0;
 
     // Votes that arrived before their block was registered here. Held only until
     // the next submit(); a vote that is still unknown after a replay is dropped,

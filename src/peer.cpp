@@ -251,6 +251,12 @@ void Peer::cast_vote(const Id& outer_id, const Id& canonical_id, const Id& paren
     pos.payload_root          = Id{};
     pos.validator_set_root    = ballot_->validator_set_root;
 
+    // Persist to durable vote journal BEFORE signing or emitting on the wire.
+    if (journal_ && journal_->admit(pos, /*accept=*/true) != VoteRefusal::None) {
+        ++votes_refused_;
+        return;
+    }
+
     const auto message = lux::consensus::canonical_vote_message(pos, /*accept=*/true);
 
     std::array<std::uint8_t, 96> sig{};

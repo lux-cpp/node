@@ -3,17 +3,24 @@
 
 #include "lux/node/engine.hpp"
 
+#include "lux/node/cert_codec.hpp"
+#include "lux/node/vote_journal.hpp"
+
 #include <algorithm>
 #include <chrono>
+#include <fstream>
 #include <mutex>
+#include <string>
 #include <thread>
 
 namespace lux::node {
 
 Engine::Engine(std::unique_ptr<VM> vm, Node2Host& host, std::mutex& guard,
-               Binding binding, Id set_root)
+               Binding binding, Id set_root, std::filesystem::path cert_dir)
     : vm_(std::move(vm)), host_(host), guard_(guard),
-      binding_(binding), set_root_(set_root) {}
+      binding_(binding), set_root_(set_root), cert_dir_(std::move(cert_dir)) {
+    if (!cert_dir_.empty()) std::filesystem::create_directories(cert_dir_);
+}
 
 lux::consensus::VotePosition Engine::position(const Block& b) const {
     lux::consensus::VotePosition pos{};
@@ -165,6 +172,7 @@ std::optional<Decided> Engine::settle(const std::shared_ptr<Block>& blk, int dea
         }
     }
     if (pending_ == blk) pending_.reset();
+    (void)store_cert(blk->height(), *cert);
     return Decided{blk, *cert};
 }
 
@@ -228,7 +236,39 @@ std::optional<Decided> Engine::follow(std::span<const std::uint8_t> bytes, int d
     return settle(blk, deadline_ms, nullptr, refused);
 }
 
-bool Engine::adopt(std::span<const std::uint8_t> bytes) {
+bool Engine::cert_matches_position(const lux::consensus::QuorumCert& cert,
+                                   const lux::consensus::VotePosition& expected) noexcept {
+    const auto& p = cert.position;
+    return p.chain_id == expected.chain_id &&
+           p.height == expected.height &&
+           lux::consensus::canonical_id_of(p) == lux::consensus::canonical_id_of(expected) &&
+           lux::consensus::parent_canonical_id_of(p) == lux::consensus::parent_canonical_id_of(expected) &&
+           p.execution_state_root == expected.execution_state_root &&
+           p.payload_root == expected.payload_root &&
+           p.validator_set_root == expected.validator_set_root;
+}
+
+bool Engine::store_cert(std::uint64_t height, const lux::consensus::QuorumCert& cert) {
+    if (!cert_dir_.empty()) {
+        std::error_code ec;
+        std::filesystem::create_directories(cert_dir_, ec);
+        if (ec) return false;
+        const auto path = cert_dir_ / (std::to_string(height) + ".qc");
+        const auto encoded = encode_quorum_cert(cert);
+        if (!write_file_atomic(path, encoded)) return false;
+    }
+    certs_[height] = cert;
+    return true;
+}
+
+bool Engine::adopt(std::span<const std::uint8_t> bytes, const lux::consensus::QuorumCert& cert) {
+    // Cryptographic finality check BEFORE touching the chain: every adopted
+    // catch-up block must carry a committee-verified Quasar QuorumCert (> 2/3
+    // stake and >= two_thirds_count distinct validators, BLS12-381 aggregate
+    // signature over the canonical vote preimage).
+    if (cert.tier != lux::consensus::Tier::Quasar) return false;
+    if (!host_.verifyCert(cert)) return false;
+
     const std::lock_guard<std::mutex> lock(guard_);
     std::shared_ptr<Block> blk;
     // The pending block, if these are its bytes, is the one object for them:
@@ -247,13 +287,19 @@ bool Engine::adopt(std::span<const std::uint8_t> bytes) {
     if (!blk || blk->height() != vm_->last_accepted_height() + 1 ||
         blk->parent() != vm_->last_accepted())
         return false;
+
+    // Bind the verified certificate to this exact block, chain, parent,
+    // execution root (under Executed binding), and validator set root.
+    if (!cert_matches_position(cert, position(*blk))) return false;
+
     try {
         if (blk != pending_ && !blk->verify()) return false;
+        if (!store_cert(blk->height(), cert)) return false;
         blk->accept();
     } catch (const std::exception&) {
         return false;
     }
-    host_.finalized(blk->height());
+    (void)host_.finalized(blk->height());
     settle_pending();
     return true;
 }
@@ -303,6 +349,24 @@ std::shared_ptr<Block> Engine::at(std::uint64_t height) {
     } catch (const std::exception&) {
         return nullptr;
     }
+}
+
+std::optional<lux::consensus::QuorumCert> Engine::cert_at(std::uint64_t height) const {
+    const auto it = certs_.find(height);
+    if (it != certs_.end()) return it->second;
+    if (cert_dir_.empty()) return std::nullopt;
+
+    const auto path = cert_dir_ / (std::to_string(height) + ".qc");
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return std::nullopt;
+    std::vector<std::uint8_t> raw((std::istreambuf_iterator<char>(in)),
+                                  std::istreambuf_iterator<char>());
+    auto cert = decode_quorum_cert(raw);
+    if (!cert || cert->tier != lux::consensus::Tier::Quasar ||
+        cert->position.height != height || !host_.verifyCert(*cert))
+        return std::nullopt;
+    certs_.emplace(height, *cert);
+    return cert;
 }
 
 }  // namespace lux::node

@@ -540,11 +540,13 @@ int run(std::span<const Spec> specs, int argc, char** argv) {
     std::unique_ptr<plugin::Chain> chainp;
     std::vector<plugin::Handler>   handlers;
     try {
-        hostp  = std::make_unique<Node2Host>(std::move(cfg));
         chainp = plugin::Chain::start(vm, with);
         chainp->enter(plugin::Phase::Bootstrapping);
         chainp->enter(plugin::Phase::Ready);
-        handlers = chainp->handlers();
+        handlers         = chainp->handlers();
+        cfg.accepted     = chainp->last_accepted_height();
+        cfg.vote_journal = std::filesystem::path(with.data_dir) / "votes.journal";
+        hostp            = std::make_unique<Node2Host>(std::move(cfg));
     } catch (const std::exception& e) {
         std::fprintf(stderr, "node %ld: cannot start — %s\n", index, e.what());
         return 2;
@@ -745,12 +747,13 @@ int run(std::span<const Spec> specs, int argc, char** argv) {
     // Transport, as luxd votes: a plugin's block does not hand its host the
     // root it executed to, so the vote binds the block and the plugin's own
     // verify is what refuses a block that does not execute.
-    Engine engine(std::move(chainp), host, rpc.guard(), Binding::Transport, set_root);
+    Engine engine(std::move(chainp), host, rpc.guard(), Binding::Transport, set_root,
+                  std::filesystem::path(with.data_dir) / "certs");
 
     // ── catching up (sync.hpp) ──────────────────────────────────────────────
-    Sync sync(engine, host, std::uint32_t(n), [&](std::uint64_t h, std::size_t seats) {
-        std::printf("node %ld: block %llu taken from %zu peers (catching up)\n", index,
-                    static_cast<unsigned long long>(h), seats);
+    Sync sync(engine, host, std::uint32_t(n), [&](std::uint64_t h, std::size_t voters) {
+        std::printf("node %ld: block %llu taken with %zu-voter Quasar cert (catching up)\n", index,
+                    static_cast<unsigned long long>(h), voters);
         std::fflush(stdout);
     });
 

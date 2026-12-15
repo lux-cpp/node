@@ -23,6 +23,7 @@
 #include "lux/node/peer_tls.hpp"
 #include "lux/node/pq_handshake.hpp"
 #include "lux/node/staking.hpp"
+#include "lux/node/vote_journal.hpp"
 
 #include <array>
 #include <chrono>
@@ -125,8 +126,14 @@ public:
     // stay counted; it does not yet implement the rest of the p2p surface.
     void step(std::chrono::milliseconds deadline);
 
-    // How many votes this peer has cast (informational, for the daemon's log).
+    // Attach a durable anti-equivocation vote journal. When set, cast_vote()
+    // persists (write + fsync + directory fsync) BEFORE signing or emitting any
+    // consensus vote on the wire, and refuses conflicting blocks or regressions.
+    void set_journal(VoteJournal* journal) noexcept { journal_ = journal; }
+
+    // How many votes this peer has cast / refused (informational, for logs/tests).
     [[nodiscard]] std::uint64_t votes_cast() const noexcept { return votes_cast_; }
+    [[nodiscard]] std::uint64_t votes_refused() const noexcept { return votes_refused_; }
 
 private:
     Peer(peer_tls::Connection conn, const staking::Identity& id, std::uint32_t network_id,
@@ -154,7 +161,9 @@ private:
     bool                      sent_peer_list_    = false;  // answered luxd's Handshake yet
     std::optional<Ballot>     ballot_;
     std::optional<Frontier>   frontier_;
+    VoteJournal*              journal_           = nullptr;
     std::uint64_t             votes_cast_        = 0;
+    std::uint64_t             votes_refused_     = 0;
     std::array<std::uint8_t, 20>                node_id_{};
     std::optional<std::array<std::uint8_t, 20>> peer_node_id_;
 };

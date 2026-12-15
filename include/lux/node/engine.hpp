@@ -26,7 +26,9 @@
 #include "lux/node/node_host.hpp"
 #include "lux/node/vm.hpp"
 
+#include <filesystem>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -81,7 +83,8 @@ public:
     // `set_root` is the commitment to the validator set the vote is cast under,
     // which every node in the quorum must compute identically.
     Engine(std::unique_ptr<VM> vm, Node2Host& host, std::mutex& guard,
-           Binding binding = Binding::Executed, Id set_root = {});
+           Binding binding = Binding::Executed, Id set_root = {},
+           std::filesystem::path cert_dir = {});
 
     Engine(const Engine&) = delete;
     Engine& operator=(const Engine&) = delete;
@@ -123,12 +126,15 @@ public:
     // certificate.
     std::optional<Decided> decide(const std::shared_ptr<Block>&, int deadline_ms);
 
-    // Take the next height as its committee decided it, from bytes enough
-    // peers agreed on (the caller counts them). Parse, verify, accept, and mark
-    // the height decided so this node never signs a sibling. False — and
-    // nothing changed — unless the block is the child of this node's tip at
-    // the next height and its chain verifies it.
-    bool adopt(std::span<const std::uint8_t> block_bytes);
+    // Take the next height as its committee decided it, verified by a Quasar
+    // QuorumCert (BLS12-381 aggregate signature over the canonical vote preimage
+    // with > 2/3 of committee stake). Verifies cert tier, committee signature,
+    // exact position binding to the parsed block, and VM verification before
+    // accepting the block, persisting the cert, and advancing the durable
+    // finalized high-water mark. False — and nothing changed — on any mismatch
+    // or invalid/under-threshold certificate.
+    bool adopt(std::span<const std::uint8_t> block_bytes,
+               const lux::consensus::QuorumCert& cert);
 
     // The height a block's bytes name, if this node's chain can read them, and
     // whether the block is a child of this node's tip.
@@ -162,6 +168,10 @@ public:
 
     // The accepted block at `height`, for a peer that is catching up.
     std::shared_ptr<Block> at(std::uint64_t height);
+
+    // The Quasar QuorumCert that certified `height` (in-memory or persisted in
+    // cert_dir), for serving certified catch-up to peers that fell behind.
+    std::optional<lux::consensus::QuorumCert> cert_at(std::uint64_t height) const;
 
     VM&       vm() noexcept { return *vm_; }
     const VM& vm() const noexcept { return *vm_; }
@@ -203,11 +213,21 @@ private:
                                   const std::function<void()>& after_submit,
                                   bool* refused = nullptr);
 
+    // True iff `cert.position` binds the exact same consensus axes as `expected`
+    // (chain, height, canonical block & parent, execution state root, payload
+    // root, and validator set root). `round` is bound by the signed preimage and
+    // verified by BLS aggregation in verifyCert().
+    static bool cert_matches_position(const lux::consensus::QuorumCert& cert,
+                                      const lux::consensus::VotePosition& expected) noexcept;
+    bool store_cert(std::uint64_t height, const lux::consensus::QuorumCert& cert);
+
     std::unique_ptr<VM> vm_;
     Node2Host&          host_;
     std::mutex&         guard_;
     Binding             binding_;
     Id                  set_root_;
+    std::filesystem::path cert_dir_;
+    mutable std::map<std::uint64_t, lux::consensus::QuorumCert> certs_;
     std::function<void()>  idle_;
     bool                   drive_ = false;
     std::shared_ptr<Block> pending_;  // under drive(): the block voted on and not yet decided
