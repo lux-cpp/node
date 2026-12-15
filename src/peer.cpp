@@ -16,6 +16,8 @@
 #include <zstd.h>
 #endif
 
+#include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <ctime>
 
@@ -69,9 +71,10 @@ std::vector<std::uint8_t> read_frame_body(peer_tls::Connection& conn, std::chron
 
 Peer Peer::connect(const std::string& host, std::uint16_t port, const staking::Identity& id,
                    Profile profile, std::uint32_t network_id, std::uint16_t advertise_port,
-                   std::chrono::milliseconds timeout) {
+                   std::chrono::milliseconds timeout,
+                   std::array<std::uint8_t, 4> advertise_ip) {
     auto conn = peer_tls::Connection::connect(host, port, id.cert_der(), id.ec_key(), timeout);
-    Peer p(std::move(conn), id, network_id, advertise_port);
+    Peer p(std::move(conn), id, network_id, advertise_port, advertise_ip);
     if (requires_pq(profile)) p.secure(timeout);
     return p;
 }
@@ -129,7 +132,7 @@ void Peer::secure(std::chrono::milliseconds deadline) {
 void Peer::send_handshake() {
     peer_wire::Writer w;
     const std::uint64_t now = std::uint64_t(std::time(nullptr));
-    const std::array<std::uint8_t, 4> v4{127, 0, 0, 1};  // loopback: this port is on 127.0.0.1
+    const auto& v4 = advertise_ip_;
 
     w.u32(network_id_);
     w.u64(now);                                                              // myTime
@@ -141,13 +144,13 @@ void Peer::send_handshake() {
     const auto ecdsa_sig =
         id_->sign_ecdsa_sha256(std::span<const std::uint8_t>(preimage.data(), preimage.size()));
     w.bytes(ecdsa_sig);                                                       // ipNodeIdSig (DER)
-    w.list_bytes({});                                                        // trackedSubnets, empty
+    w.list_bytes({});                                                        // tracked chains, empty
 
     w.present();                                                             // Client
     w.text("lux");
     w.u32(1);
-    w.u32(36);
-    w.u32(181);
+    w.u32(37);
+    w.u32(19);
 
     w.list_u32({});                                                          // supportedLps
     w.list_u32({});                                                          // objectedLps
@@ -156,7 +159,7 @@ void Peer::send_handshake() {
     const auto bls_pop = id_->pop_sign(std::span<const std::uint8_t>(preimage.data(), preimage.size()));
     w.bytes(std::span<const std::uint8_t>(bls_pop.data(), bls_pop.size()));  // ipBlsSig
 
-    w.boolean(true);                                                        // allSubnets
+    w.boolean(true);                                                        // track all chains
 
     conn_.write_all(w.frame(Tag::Handshake));
 }
@@ -177,17 +180,104 @@ void Peer::send_pong() {
 
 namespace {
 void send_chits(peer_tls::Connection& conn, std::span<const std::uint8_t> chain_id_bytes,
-                std::uint32_t request_id, const Id& id_value, std::uint64_t height) {
+                std::uint32_t request_id, const Id& preferred, const Id& accepted,
+                std::uint64_t height) {
     peer_wire::Writer w;
     w.bytes(chain_id_bytes);
     w.u32(request_id);
-    w.bytes(std::span<const std::uint8_t>(id_value.data(), id_value.size()));  // preferred
-    w.bytes(std::span<const std::uint8_t>(id_value.data(), id_value.size()));  // preferred (again)
-    w.bytes(std::span<const std::uint8_t>(id_value.data(), id_value.size()));  // accepted
+    w.bytes(std::span<const std::uint8_t>(preferred.data(), preferred.size()));  // preferred
+    w.bytes(std::span<const std::uint8_t>(preferred.data(), preferred.size()));  // preferredAtHeight
+    w.bytes(std::span<const std::uint8_t>(accepted.data(), accepted.size()));    // accepted
     w.u64(height);
     conn.write_all(w.frame(Tag::Chits));
 }
+
+std::optional<Peer::InnerHeader> decode_header_fields(const lux::node::rlp::Item& hdr) {
+    if (!hdr.list) return std::nullopt;
+    auto fields = lux::node::rlp::items(hdr.payload);
+    if (!fields || fields->size() < 15) return std::nullopt;
+    const auto& parent_item = (*fields)[0];
+    const auto& state_item  = (*fields)[3];
+    if (parent_item.list || parent_item.payload.size() != 32) return std::nullopt;
+    if (state_item.list || state_item.payload.size() != 32) return std::nullopt;
+    const auto number = lux::node::rlp::u64((*fields)[8]);
+    if (!number) return std::nullopt;
+
+    Peer::InnerHeader out;
+    out.canonical_id = keccak_id(hdr.raw);
+    std::copy(parent_item.payload.begin(), parent_item.payload.end(), out.parent_canonical_id.begin());
+    std::copy(state_item.payload.begin(), state_item.payload.end(), out.state_root.begin());
+    out.height = *number;
+    return out;
+}
+
+std::string hex32(const Id& id) {
+    static constexpr char d[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(64);
+    for (auto c : id) { out.push_back(d[c >> 4]); out.push_back(d[c & 0xf]); }
+    return out;
+}
 }  // namespace
+
+std::span<const std::uint8_t> Peer::unsigned_prefix(std::span<const std::uint8_t> container) noexcept {
+    if (container.size() >= 16 && container[0] == 'Z' && container[1] == 'A' &&
+        container[2] == 'P' && container[3] == 0x00) {
+        const std::uint32_t n = std::uint32_t(container[12]) |
+                                (std::uint32_t(container[13]) << 8) |
+                                (std::uint32_t(container[14]) << 16) |
+                                (std::uint32_t(container[15]) << 24);
+        if (n >= 16 && n <= container.size()) {
+            return container.subspan(0, n);
+        }
+    }
+    return container;
+}
+
+std::optional<Peer::InnerHeader> Peer::parse_inner_header(std::span<const std::uint8_t> container) {
+    const auto slice = unsigned_prefix(container);
+    for (std::size_t off = 0; off < slice.size(); ++off) {
+        const auto candidate = slice.subspan(off);
+        auto outer = lux::node::rlp::item(candidate);
+        if (!outer || !outer->list || off + outer->raw.size() != slice.size()) continue;
+        // Standard Go/EVM block is RLP([header, txs, uncles, ...]) where item 0 is the header list.
+        if (auto outer_items = lux::node::rlp::items(outer->payload); outer_items && !outer_items->empty()) {
+            if (auto h = decode_header_fields((*outer_items)[0])) return h;
+        }
+        // Fallback: container ended directly with a bare header RLP list.
+        if (auto h = decode_header_fields(*outer)) return h;
+    }
+    return std::nullopt;
+}
+
+void Peer::remember_pending(const Id& outer_id, std::uint64_t height) {
+    for (const auto& p : pending_)
+        if (p.outer_id == outer_id) return;
+    if (pending_.size() >= 64) pending_.erase(pending_.begin());
+    pending_.push_back(PendingBlock{outer_id, height});
+}
+
+void Peer::follow_certified(const Id& outer_id) {
+    std::uint64_t cert_height = 0;
+    bool found = false;
+    for (const auto& p : pending_) {
+        if (p.outer_id == outer_id) {
+            cert_height = p.height;
+            found = true;
+            break;
+        }
+    }
+    if (!found) return;
+    if (!frontier_ || cert_height > frontier_->height) {
+        frontier_ = Frontier{outer_id, cert_height};
+        std::printf("lux-join: certified height=%llu outer=0x%s\n",
+                    static_cast<unsigned long long>(cert_height), hex32(outer_id).c_str());
+        std::fflush(stdout);
+    }
+    pending_.erase(std::remove_if(pending_.begin(), pending_.end(),
+                                  [cert_height](const PendingBlock& p) { return p.height <= cert_height; }),
+                   pending_.end());
+}
 
 void Peer::handle_push_query(std::span<const std::uint8_t> body) {
     peer_wire::Reader r(body);
@@ -197,51 +287,84 @@ void Peer::handle_push_query(std::span<const std::uint8_t> body) {
     (void)r.u64();  // deadline — not enforced by this minimal responder
     const auto container = r.bytes();
 
-    const Id outer_id = sha256_id(container);
+    const Id outer_id = sha256_id(unsigned_prefix(container));
+    const auto inner = parse_inner_header(container);
+    if (inner) remember_pending(outer_id, inner->height);
 
-    // A previously-tracked frontier answers THIS query's Chits — the reply
-    // reports what this validator already believed before this query arrived,
-    // never the query's own contents.
-    if (frontier_) send_chits(conn_, chain_id_bytes, request_id, frontier_->outer_id, frontier_->height);
+    // Chits report preferred=outer_id and accepted=our current certified frontier.
+    if (frontier_ && ballot_ && chain_id_bytes.size() == 32 &&
+        std::memcmp(chain_id_bytes.data(), ballot_->chain_id.data(), 32) == 0) {
+        send_chits(conn_, chain_id_bytes, request_id, outer_id, frontier_->outer_id, frontier_->height);
+    }
 
-    // Find the inner Ethereum header: the RLP long-list item that is the LAST
-    // thing in the container and consumes exactly the remaining bytes — found
-    // by shape (node.rs's `inner_header()`), because the wrapping envelope's
-    // own field widths are not assumed fixed here.
-    std::optional<lux::node::rlp::Item> header_item;
-    for (std::size_t off = 0; off < container.size(); ++off) {
-        const auto candidate = std::span<const std::uint8_t>(container).subspan(off);
-        auto it = lux::node::rlp::item(candidate);
-        if (it && it->list && off + it->raw.size() == container.size()) {
-            header_item = it;
-            break;
+    if (!inner) return;
+    if (ballot_ && (chain_id_bytes.size() != 32 ||
+                    std::memcmp(chain_id_bytes.data(), ballot_->chain_id.data(), 32) != 0)) {
+        return;
+    }
+
+    cast_vote(outer_id, inner->canonical_id, inner->parent_canonical_id, inner->state_root, inner->height);
+}
+
+void Peer::handle_get_accepted_frontier(std::span<const std::uint8_t> body) {
+    if (!frontier_ || !ballot_) return;
+    peer_wire::Reader r(body);
+    r.tag();
+    const auto chain_id_bytes = r.bytes();
+    const std::uint32_t request_id = r.u32();
+    if (chain_id_bytes.size() != 32 ||
+        std::memcmp(chain_id_bytes.data(), ballot_->chain_id.data(), 32) != 0) {
+        return;
+    }
+    peer_wire::Writer w;
+    w.bytes(chain_id_bytes);
+    w.u32(request_id);
+    w.bytes(std::span<const std::uint8_t>(frontier_->outer_id.data(), frontier_->outer_id.size()));
+    conn_.write_all(w.frame(Tag::AcceptedFrontier));
+}
+
+void Peer::handle_get_accepted(std::span<const std::uint8_t> body) {
+    if (!frontier_ || !ballot_) return;
+    peer_wire::Reader r(body);
+    r.tag();
+    const auto chain_id_bytes = r.bytes();
+    const std::uint32_t request_id = r.u32();
+    (void)r.u64();  // deadline
+    std::vector<std::vector<std::uint8_t>> known;
+    if (chain_id_bytes.size() == 32 &&
+        std::memcmp(chain_id_bytes.data(), ballot_->chain_id.data(), 32) == 0) {
+        const auto ids = r.list_bytes();
+        for (const auto& cid : ids) {
+            if (cid.size() == 32 && std::memcmp(cid.data(), frontier_->outer_id.data(), 32) == 0) {
+                known.push_back(cid);
+            }
         }
     }
-    if (!header_item) return;  // nothing to vote on this round
+    peer_wire::Writer w;
+    w.bytes(chain_id_bytes);
+    w.u32(request_id);
+    w.list_bytes(known);
+    conn_.write_all(w.frame(Tag::Accepted));
+}
 
-    const Id canonical_id = keccak_id(header_item->raw);  // == the Ethereum block hash
-
-    // Ethereum header field order: parentHash unclesHash coinbase stateRoot
-    // txRoot receiptRoot bloom difficulty number ... — only parentHash (0)
-    // and number (8) are needed for a Position.
-    auto fields = lux::node::rlp::items(header_item->payload);
-    if (!fields || fields->size() <= 8) return;
-
-    Id parent_canonical_id{};
-    const auto& parent_item = (*fields)[0];
-    if (!parent_item.list && parent_item.payload.size() == 32)
-        std::copy(parent_item.payload.begin(), parent_item.payload.end(), parent_canonical_id.begin());
-
-    Id state_root{};
-    const auto& state_item = (*fields)[3];
-    if (!state_item.list && state_item.payload.size() == 32)
-        std::copy(state_item.payload.begin(), state_item.payload.end(), state_root.begin());
-
-    const auto number = lux::node::rlp::u64((*fields)[8]);
-    const std::uint64_t height = number.value_or(0);
-
-    cast_vote(outer_id, canonical_id, parent_canonical_id, state_root, height);
-    frontier_ = Frontier{outer_id, height};
+void Peer::handle_gossip(std::span<const std::uint8_t> body) {
+    peer_wire::Reader r(body);
+    r.tag();
+    const auto chain_id_bytes = r.bytes();
+    const auto app = r.bytes();
+    if (ballot_ && (chain_id_bytes.size() != 32 ||
+                    std::memcmp(chain_id_bytes.data(), ballot_->chain_id.data(), 32) != 0)) {
+        return;
+    }
+    // "LXQ\x01" || kind(1) || outerBlockID(32) || payload
+    if (app.size() >= 37 && app[0] == 'L' && app[1] == 'X' && app[2] == 'Q' && app[3] == 0x01) {
+        const std::uint8_t kind = app[4];
+        if (kind == 0x02) {  // CERT
+            Id outer_id{};
+            std::memcpy(outer_id.data(), app.data() + 5, 32);
+            follow_certified(outer_id);
+        }
+    }
 }
 
 void Peer::cast_vote(const Id& outer_id, const Id& canonical_id, const Id& parent_canonical_id,
@@ -300,6 +423,10 @@ void Peer::cast_vote(const Id& outer_id, const Id& canonical_id, const Id& paren
     w.bytes(envelope);
     conn_.write_all(w.frame(Tag::Gossip));
     ++votes_cast_;
+    std::printf("lux-join: voted height=%llu block=0x%s stateRoot=0x%s outer=0x%s\n",
+                static_cast<unsigned long long>(height), hex32(canonical_id).c_str(),
+                hex32(state_root).c_str(), hex32(outer_id).c_str());
+    std::fflush(stdout);
 }
 
 void Peer::track(const Ballot& ballot, const Frontier& initial) {
@@ -351,11 +478,7 @@ std::vector<std::uint8_t> unwrap_zstd_frame(std::span<const std::uint8_t> body) 
 #endif
 }
 
-void Peer::read_frame_dispatch(std::chrono::milliseconds deadline) {
-    auto body = read_frame_body(conn_, deadline);
-    if (!body.empty() && body[0] == std::uint8_t(Tag::CompressedZstd)) {
-        body = unwrap_zstd_frame(body);
-    }
+void Peer::dispatch_frame(std::span<const std::uint8_t> body) {
     peer_wire::Reader r(body);
     const auto tag = r.tag();
     switch (tag) {
@@ -377,12 +500,29 @@ void Peer::read_frame_dispatch(std::chrono::milliseconds deadline) {
         case Tag::PeerList:
             accepted_ = true;  // this flips OUR finishedHandshake — not the Handshake exchange itself
             break;
+        case Tag::GetAcceptedFrontier:
+            handle_get_accepted_frontier(body);
+            break;
+        case Tag::GetAccepted:
+            handle_get_accepted(body);
+            break;
         case Tag::PushQuery:
             handle_push_query(body);
+            break;
+        case Tag::Gossip:
+            handle_gossip(body);
             break;
         default:
             break;  // read and drop — outside this responder's surface for now
     }
+}
+
+void Peer::read_frame_dispatch(std::chrono::milliseconds deadline) {
+    auto body = read_frame_body(conn_, deadline);
+    if (!body.empty() && body[0] == std::uint8_t(Tag::CompressedZstd)) {
+        body = unwrap_zstd_frame(body);
+    }
+    dispatch_frame(body);
 }
 
 void Peer::join(std::chrono::milliseconds deadline) {

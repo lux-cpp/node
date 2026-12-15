@@ -13,6 +13,7 @@
 #include "lux/consensus/registration.hpp"
 #include "lux/node/engine.hpp"
 #include "lux/node/node_host.hpp"
+#include "lux/node/peer.hpp"
 #include "lux/node/plugin.hpp"
 
 #include <algorithm>
@@ -378,11 +379,81 @@ void test_bls_quorum_cert_parity() {
           "exact 2/3 stake (200/300) rejected as StakeBelowSupermajority");
 }
 
+void test_peer_unsigned_prefix_and_inner_header() {
+    Id parent{};
+    parent.fill(0x11);
+    Id ommers{};
+    ommers.fill(0x22);
+    std::array<std::uint8_t, 20> coinbase{};
+    coinbase.fill(0x33);
+    Id state_root{};
+    state_root.fill(0x44);
+    Id tx_root{};
+    tx_root.fill(0x55);
+    Id rcpt_root{};
+    rcpt_root.fill(0x66);
+    std::vector<std::uint8_t> empty_bytes{};
+    std::array<std::uint8_t, 1> height_byte{0x2a};  // height 42
+
+    auto header = rlp_list({
+        rlp_bytes(parent),
+        rlp_bytes(ommers),
+        rlp_bytes(coinbase),
+        rlp_bytes(state_root),
+        rlp_bytes(tx_root),
+        rlp_bytes(rcpt_root),
+        rlp_bytes(empty_bytes),  // logsBloom
+        rlp_bytes(empty_bytes),  // difficulty
+        rlp_bytes(height_byte),  // number = 42
+        rlp_bytes(empty_bytes),  // gasLimit
+        rlp_bytes(empty_bytes),  // gasUsed
+        rlp_bytes(empty_bytes),  // time
+        rlp_bytes(empty_bytes),  // extra
+        rlp_bytes(parent),       // mixDigest
+        rlp_bytes(empty_bytes),  // nonce
+    });
+    auto empty_list = rlp_list({});
+    auto outer_block = rlp_list({header, empty_list, empty_list});
+
+    // Build a synthetic Go proposervm ZAP container:
+    //   "ZAP\x00" + 8 bytes metadata + LE u32 unsigned_len + 12 bytes envelope + outer_block + 64B trailing sigBytes
+    std::vector<std::uint8_t> container{'Z', 'A', 'P', 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    for (int i = 0; i < 12; ++i) container.push_back(static_cast<std::uint8_t>(0xaa + i));
+    container.insert(container.end(), outer_block.begin(), outer_block.end());
+    const std::uint32_t unsigned_len = static_cast<std::uint32_t>(container.size());
+    container[12] = static_cast<std::uint8_t>(unsigned_len & 0xff);
+    container[13] = static_cast<std::uint8_t>((unsigned_len >> 8) & 0xff);
+    container[14] = static_cast<std::uint8_t>((unsigned_len >> 16) & 0xff);
+    container[15] = static_cast<std::uint8_t>((unsigned_len >> 24) & 0xff);
+    // Append trailing sigBytes (must be stripped by unsigned_prefix).
+    for (int i = 0; i < 64; ++i) container.push_back(static_cast<std::uint8_t>(0xfe));
+
+    const auto prefix = peer::Peer::unsigned_prefix(container);
+    check(prefix.size() == unsigned_len,
+          "Peer::unsigned_prefix strips trailing proposervm sigBytes via ZAP[12..16]");
+
+    const auto parsed_zap = peer::Peer::parse_inner_header(container);
+    check(parsed_zap.has_value(), "Peer::parse_inner_header decodes outer RLP inside signed ZAP container");
+    if (parsed_zap) {
+        check(parsed_zap->parent_canonical_id == parent, "parse_inner_header parentHash matches");
+        check(parsed_zap->state_root == state_root, "parse_inner_header stateRoot matches");
+        check(parsed_zap->height == 42, "parse_inner_header height == 42");
+    }
+
+    const auto parsed_bare = peer::Peer::parse_inner_header(header);
+    check(parsed_bare.has_value(), "Peer::parse_inner_header supports bare header RLP fallback");
+    if (parsed_zap && parsed_bare) {
+        check(parsed_zap->canonical_id == parsed_bare->canonical_id,
+              "outer RLP block and bare header yield identical canonical_id");
+    }
+}
+
 }  // namespace
 
 int main() {
     test_binding_policy_and_plugin_rlp();
     test_bls_quorum_cert_parity();
+    test_peer_unsigned_prefix_and_inner_header();
     if (g_fail != 0) {
         std::printf("FAIL (%d failures)\n", g_fail);
         return 1;
