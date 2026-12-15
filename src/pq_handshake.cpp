@@ -642,11 +642,260 @@ Outcome run_responder(const Identity& id,
                                         peer_mldsa_pub, id.public_key());
     const auto digest = transcript_hash(bound);
 
-    out.ok             = true;
-    out.peer_node_id   = peer_node_id;
-    out.peer_mldsa_pub = peer_mldsa_pub;
-    out.aead_key       = aead_key(kKEMSchemeMLKEM768, shared_secret, digest);
-    out.shared_secret  = shared_secret;
+    out.ok                 = true;
+    out.peer_node_id       = peer_node_id;
+    out.peer_mldsa_pub     = peer_mldsa_pub;
+    out.aead_key           = aead_key(kKEMSchemeMLKEM768, shared_secret, digest);
+    out.shared_secret      = shared_secret;
+    out.negotiated_version = kProtocolVersionV1;
+    return out;
+}
+
+namespace {
+
+std::vector<std::uint8_t> channel_bound(std::span<const std::uint8_t> msg,
+                                        std::span<const std::uint8_t> channel) {
+    std::vector<std::uint8_t> out;
+    out.reserve(msg.size() + 4 + channel.size());
+    out.insert(out.end(), msg.begin(), msg.end());
+    append_lp(out, channel);
+    return out;
+}
+
+}  // namespace
+
+Outcome run_initiator_with(const Identity& id,
+                           const std::function<void(std::span<const std::uint8_t>)>& write_frame,
+                           const std::function<std::vector<std::uint8_t>()>& read_frame,
+                           const HandshakeOptions& opts) {
+    if (opts.version == kProtocolVersionV1) {
+        if (!opts.allow_legacy_v1) {
+            Outcome out;
+            out.error = "legacy PQ handshake v1 not allowed";
+            return out;
+        }
+        return run_initiator(id, write_frame, read_frame, opts.chain_id);
+    }
+    Outcome out;
+    if (opts.version != kProtocolVersionV2) {
+        out.error = "unsupported local PQ handshake version";
+        return out;
+    }
+
+    std::vector<std::uint8_t> kem_pk, kem_sk;
+    if (!kem_keypair_impl(kem_pk, kem_sk)) {
+        out.error = "mlkem768_keypair failed";
+        return out;
+    }
+
+    std::vector<std::uint8_t> init_prefix;
+    init_prefix.push_back(kProtocolVersionV2);
+    init_prefix.push_back(kProfileStrictPQ);
+    init_prefix.insert(init_prefix.end(), opts.chain_id.begin(), opts.chain_id.end());
+    init_prefix.push_back(kKEMSchemeMLKEM768);
+    const auto me = id.node_id();
+    init_prefix.insert(init_prefix.end(), me.begin(), me.end());
+    append_lp(init_prefix, id.public_key());
+    append_lp(init_prefix, kem_pk);
+
+    const auto init_sign_input = channel_bound(init_prefix, opts.channel);
+    const auto sig = sign(id.secret_key(), kContextV2Initiator, init_sign_input);
+    if (sig.empty()) {
+        out.error = "mldsa65_sign_ctx (INIT v2) failed";
+        return out;
+    }
+    std::vector<std::uint8_t> init_bytes = init_prefix;
+    append_lp(init_bytes, sig);
+    write_frame(init_bytes);
+
+    const auto resp_bytes = read_frame();
+    std::uint8_t                 resp_version = 0, resp_profile = 0, resp_kem_scheme = 0;
+    std::array<std::uint8_t, 32> resp_chain{};
+    std::array<std::uint8_t, 20> resp_node_id{};
+    std::vector<std::uint8_t>    resp_mldsa_pub, resp_kem_ct, resp_sig;
+    try {
+        Cursor r(resp_bytes);
+        resp_version = r.u8();
+        resp_profile = r.u8();
+        r.fixed(resp_chain);
+        resp_kem_scheme = r.u8();
+        r.fixed(resp_node_id);
+        resp_mldsa_pub = r.bytes();
+        resp_kem_ct    = r.bytes();
+        resp_sig       = r.bytes();
+        if (r.remaining() != 0) { out.error = "RESP has trailing bytes"; return out; }
+    } catch (const std::exception& e) {
+        out.error = e.what();
+        return out;
+    }
+
+    if (resp_version != kProtocolVersionV2) { out.error = "RESP: unexpected ProtocolVersion"; return out; }
+    if (resp_profile != kProfileStrictPQ) { out.error = "RESP: unexpected Profile"; return out; }
+    if (resp_chain != opts.chain_id) { out.error = "RESP: ChainID mismatch"; return out; }
+    if (resp_kem_scheme != kKEMSchemeMLKEM768) { out.error = "RESP: unexpected KEMScheme"; return out; }
+    if (resp_node_id == std::array<std::uint8_t, 20>{}) { out.error = "RESP: NodeID is zero"; return out; }
+    if (resp_mldsa_pub.size() != kMLDSA65PublicKeySize) { out.error = "RESP: ML-DSA public key wrong size"; return out; }
+    if (resp_kem_ct.size() != kMLKEM768CiphertextSize) { out.error = "RESP: KEM ciphertext wrong size"; return out; }
+    if (resp_sig.size() != kMLDSA65SignatureSize) { out.error = "RESP: signature wrong size"; return out; }
+
+    std::vector<std::uint8_t> resp_fields;
+    resp_fields.push_back(resp_version);
+    resp_fields.push_back(resp_profile);
+    resp_fields.insert(resp_fields.end(), resp_chain.begin(), resp_chain.end());
+    resp_fields.push_back(resp_kem_scheme);
+    resp_fields.insert(resp_fields.end(), resp_node_id.begin(), resp_node_id.end());
+    append_lp(resp_fields, resp_mldsa_pub);
+    append_lp(resp_fields, resp_kem_ct);
+
+    std::vector<std::uint8_t> resp_prefix = init_bytes;
+    resp_prefix.insert(resp_prefix.end(), resp_fields.begin(), resp_fields.end());
+    const auto resp_sign_input = channel_bound(resp_prefix, opts.channel);
+    if (!verify(resp_mldsa_pub, kContextV2Responder, resp_sign_input, resp_sig)) {
+        out.error = "responder signature failed";
+        return out;
+    }
+
+    std::array<std::uint8_t, 32> shared_secret{};
+    if (!kem_decapsulate_impl(kem_sk, resp_kem_ct, shared_secret)) {
+        out.error = "mlkem768_decapsulate failed";
+        return out;
+    }
+
+    std::vector<std::uint8_t> resp_canonical = resp_fields;
+    append_lp(resp_canonical, resp_sig);
+    const auto bound = bind_transcript(init_bytes, resp_canonical, kProfileStrictPQ, opts.chain_id,
+                                       id.public_key(), resp_mldsa_pub);
+    const auto finish_input = channel_bound(bound, opts.channel);
+    const auto finish_sig = sign(id.secret_key(), kContextV2Finish, finish_input);
+    if (finish_sig.empty()) {
+        out.error = "mldsa65_sign_ctx (FINISH v2) failed";
+        return out;
+    }
+    write_frame(finish_sig);
+
+    const auto digest = transcript_hash(bound);
+    const auto key    = aead_key(kKEMSchemeMLKEM768, shared_secret, digest);
+    if (derive_node_id(resp_mldsa_pub) != resp_node_id) {
+        out.error = "peer identity binding failed: claimed NodeID does not match its ML-DSA key";
+        return out;
+    }
+
+    out.ok                 = true;
+    out.peer_node_id       = resp_node_id;
+    out.peer_mldsa_pub     = resp_mldsa_pub;
+    out.aead_key           = key;
+    out.shared_secret      = shared_secret;
+    out.negotiated_version = kProtocolVersionV2;
+    return out;
+}
+
+Outcome run_responder_with(const Identity& id,
+                           const std::function<void(std::span<const std::uint8_t>)>& write_frame,
+                           const std::function<std::vector<std::uint8_t>()>& read_frame,
+                           const HandshakeOptions& opts) {
+    Outcome out;
+    const auto init_bytes = read_frame();
+
+    std::uint8_t                 version = 0, profile = 0, scheme = 0;
+    std::array<std::uint8_t, 32> chain{};
+    std::array<std::uint8_t, 20> peer_node_id{};
+    std::vector<std::uint8_t>    peer_mldsa_pub, peer_kem_pub, peer_sig;
+    std::size_t                  prefix_len = 0;
+    try {
+        Cursor r(init_bytes);
+        version = r.u8();
+        profile = r.u8();
+        r.fixed(chain);
+        scheme = r.u8();
+        r.fixed(peer_node_id);
+        peer_mldsa_pub = r.bytes();
+        peer_kem_pub   = r.bytes();
+        prefix_len     = init_bytes.size() - r.remaining();
+        peer_sig       = r.bytes();
+        if (r.remaining() != 0) { out.error = "INIT has trailing bytes"; return out; }
+    } catch (const std::exception& e) {
+        out.error = e.what();
+        return out;
+    }
+
+    const bool ok_ver = (version == kProtocolVersionV2) ||
+                        (version == kProtocolVersionV1 && opts.allow_legacy_v1);
+    if (!ok_ver) { out.error = "INIT: unexpected ProtocolVersion"; return out; }
+    if (profile != kProfileStrictPQ) { out.error = "INIT: unexpected Profile"; return out; }
+    if (chain != opts.chain_id) { out.error = "INIT: ChainID mismatch"; return out; }
+    if (scheme != kKEMSchemeMLKEM768) { out.error = "INIT: unexpected KEMScheme"; return out; }
+    if (peer_node_id == std::array<std::uint8_t, 20>{}) { out.error = "INIT: NodeID is zero"; return out; }
+    if (peer_mldsa_pub.size() != kMLDSA65PublicKeySize) { out.error = "INIT: ML-DSA public key wrong size"; return out; }
+    if (peer_kem_pub.size() != kMLKEM768PublicKeySize) { out.error = "INIT: KEM public key wrong size"; return out; }
+    if (peer_sig.size() != kMLDSA65SignatureSize) { out.error = "INIT: signature wrong size"; return out; }
+
+    const std::span<const std::uint8_t> init_prefix_span(init_bytes.data(), prefix_len);
+    const bool init_verified = (version == kProtocolVersionV1)
+                                   ? verify(peer_mldsa_pub, kContextInitiator, init_prefix_span, peer_sig)
+                                   : verify(peer_mldsa_pub, kContextV2Initiator,
+                                            channel_bound(init_prefix_span, opts.channel), peer_sig);
+    if (!init_verified) {
+        out.error = "initiator signature failed";
+        return out;
+    }
+    if (derive_node_id(peer_mldsa_pub) != peer_node_id) {
+        out.error = "peer identity binding failed: claimed NodeID does not match its ML-DSA key";
+        return out;
+    }
+
+    const auto encap = kem_encapsulate(peer_kem_pub);
+    if (!encap) {
+        out.error = "mlkem768_encapsulate failed";
+        return out;
+    }
+
+    const auto                me = id.node_id();
+    std::vector<std::uint8_t> fields;
+    fields.push_back(version);
+    fields.push_back(kProfileStrictPQ);
+    fields.insert(fields.end(), opts.chain_id.begin(), opts.chain_id.end());
+    fields.push_back(kKEMSchemeMLKEM768);
+    fields.insert(fields.end(), me.begin(), me.end());
+    append_lp(fields, id.public_key());
+    append_lp(fields, encap->ciphertext);
+
+    std::vector<std::uint8_t> signed_over = init_bytes;
+    signed_over.insert(signed_over.end(), fields.begin(), fields.end());
+
+    const auto sig = (version == kProtocolVersionV1)
+                         ? sign(id.secret_key(), kContextResponder, signed_over)
+                         : sign(id.secret_key(), kContextV2Responder,
+                                channel_bound(signed_over, opts.channel));
+    if (sig.empty()) {
+        out.error = "mldsa65_sign_ctx (RESP) failed";
+        return out;
+    }
+
+    std::vector<std::uint8_t> resp_canonical = fields;
+    append_lp(resp_canonical, sig);
+    write_frame(resp_canonical);
+
+    const auto bound = bind_transcript(init_bytes, resp_canonical, kProfileStrictPQ, opts.chain_id,
+                                       peer_mldsa_pub, id.public_key());
+    if (version >= kProtocolVersionV2) {
+        const auto finish_sig = read_frame();
+        if (finish_sig.size() != kMLDSA65SignatureSize) {
+            out.error = "FINISH: signature wrong size";
+            return out;
+        }
+        if (!verify(peer_mldsa_pub, kContextV2Finish, channel_bound(bound, opts.channel), finish_sig)) {
+            out.error = "initiator FINISH signature failed";
+            return out;
+        }
+    }
+
+    const auto digest      = transcript_hash(bound);
+    out.ok                 = true;
+    out.peer_node_id       = peer_node_id;
+    out.peer_mldsa_pub     = peer_mldsa_pub;
+    out.aead_key           = aead_key(kKEMSchemeMLKEM768, encap->shared_secret, digest);
+    out.shared_secret      = encap->shared_secret;
+    out.negotiated_version = version;
     return out;
 }
 

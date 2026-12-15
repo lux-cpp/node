@@ -282,6 +282,7 @@ add_library(node STATIC
     src/peer_tls.cpp      # TLS 1.3 + X25519MLKEM768, over AWS-LC
     src/keccak.cpp        # SHAKE256/cSHAKE256 and the SP 800-185 encodings under them
     src/pq_handshake.cpp  # ML-DSA-65 identity + ML-KEM-768 session, the strict-PQ link
+    src/wire_v2.cpp       # canonical wire_v2 ZAP/PQ validator wire codec + ChaCha20-Poly1305 AEAD
     src/peer.cpp)         # the p2p Handshake/PushQuery/vote path to a live luxd
 target_include_directories(node PUBLIC include "${ZAP_DIR}")
 target_link_libraries(node PUBLIC consensus Threads::Threads awslc_ssl)
@@ -359,7 +360,7 @@ target_compile_options(lux-join PRIVATE -Wall -Wextra)
 #                   and driven through a height over ZAP
 enable_testing()
 
-set(NODE_TESTS frame_reader wire_vector mesh_transport mesh_formation node_cluster node_liveness view_change boot_floor hostile_decode set_root committee chain_route env_registry archive_proxy pq_handshake pq_vector crypto_vectors run engine kms)
+set(NODE_TESTS frame_reader wire_vector wire_v2 mesh_transport mesh_formation node_cluster node_liveness view_change boot_floor hostile_decode set_root committee chain_route env_registry archive_proxy pq_handshake pq_vector crypto_vectors run engine kms)
 foreach(_t ${NODE_TESTS})
     add_executable(${_t}_test test/${_t}_test.cpp)
     target_link_libraries(${_t}_test PRIVATE node)
@@ -391,6 +392,9 @@ target_compile_definitions(pq_vector_test PRIVATE
   PQ_VECTORS="${CMAKE_CURRENT_SOURCE_DIR}/test/pq")
 target_compile_definitions(crypto_vectors_test PRIVATE
   PQ_VECTORS="${CMAKE_CURRENT_SOURCE_DIR}/test/pq")
+
+target_compile_definitions(wire_v2_test PRIVATE
+  WIRE_V2_VECTORS="${CMAKE_CURRENT_SOURCE_DIR}/test/wire")
 
 # Apply NODE_SANITIZE to node's own targets only (the consensus subdir scopes
 # its own; blst/bls stay clean). One place for the whole node surface.
