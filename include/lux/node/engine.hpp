@@ -32,6 +32,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <string_view>
 
 namespace lux::node {
 
@@ -58,8 +59,40 @@ namespace lux::node {
 // too — at which point this collapses back to one answer, which is where it
 // should end up.
 enum class Binding {
-    Executed,   // bind the root this node computed — a C++-only cluster
-    Transport,  // leave it empty, as luxd does — a mixed cluster
+    Executed,   // bind the root this node computed
+    Transport,  // leave it empty, as existing Go/proposervm mainnets do
+};
+
+[[nodiscard]] const char* binding_name(Binding b) noexcept;
+[[nodiscard]] std::optional<Binding> parse_binding(std::string_view text) noexcept;
+
+// Height-aware vote binding policy. Mirrors Go VoteBindingPolicy and Rust
+// VoteBindingPolicy identically:
+//   1. mode == Binding::Executed -> Executed at all heights.
+//   2. executed_at_height && height >= *executed_at_height -> Executed.
+//   3. Otherwise -> Transport.
+struct BindingPolicy {
+    Binding                      mode = Binding::Transport;
+    std::optional<std::uint64_t> executed_at_height{};
+
+    [[nodiscard]] static constexpr BindingPolicy transport() noexcept {
+        return BindingPolicy{Binding::Transport, std::nullopt};
+    }
+    [[nodiscard]] static constexpr BindingPolicy executed() noexcept {
+        return BindingPolicy{Binding::Executed, std::nullopt};
+    }
+    [[nodiscard]] static constexpr BindingPolicy upgrade_gated(std::uint64_t activation_height) noexcept {
+        return BindingPolicy{Binding::Transport, activation_height};
+    }
+    [[nodiscard]] constexpr Binding effective(std::uint64_t height) const noexcept {
+        if (mode == Binding::Executed) return Binding::Executed;
+        if (executed_at_height && height >= *executed_at_height) return Binding::Executed;
+        return Binding::Transport;
+    }
+    [[nodiscard]] constexpr Id effective_state_root(std::uint64_t height,
+                                                    const Id&     executed_root) const noexcept {
+        return effective(height) == Binding::Executed ? executed_root : kEmptyId;
+    }
 };
 
 // One decided height: the block, and the certificate that decided it.
@@ -84,6 +117,9 @@ public:
     // which every node in the quorum must compute identically.
     Engine(std::unique_ptr<VM> vm, Node2Host& host, std::mutex& guard,
            Binding binding = Binding::Executed, Id set_root = {},
+           std::filesystem::path cert_dir = {});
+    Engine(std::unique_ptr<VM> vm, Node2Host& host, std::mutex& guard,
+           BindingPolicy binding, Id set_root = {},
            std::filesystem::path cert_dir = {});
 
     Engine(const Engine&) = delete;
@@ -178,6 +214,11 @@ public:
 
     std::uint64_t height() const { return vm_->last_accepted_height(); }
 
+    [[nodiscard]] BindingPolicy binding_policy() const noexcept { return binding_; }
+    [[nodiscard]] lux::consensus::VotePosition position_for(const Block& b) const {
+        return position(b);
+    }
+
     // MAY THIS NODE PUT ITS SIGNATURE ON A HEIGHT AT ALL.
     //
     // False when the chain's tip sits above the highest height this node
@@ -224,7 +265,7 @@ private:
     std::unique_ptr<VM> vm_;
     Node2Host&          host_;
     std::mutex&         guard_;
-    Binding             binding_;
+    BindingPolicy       binding_;
     Id                  set_root_;
     std::filesystem::path cert_dir_;
     mutable std::map<std::uint64_t, lux::consensus::QuorumCert> certs_;

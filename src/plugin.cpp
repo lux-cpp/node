@@ -3,6 +3,8 @@
 
 #include "lux/node/plugin.hpp"
 
+#include "rlp.hpp"
+
 #include "lux/zap/client.hpp"
 #include "lux/zap/wire.hpp"
 
@@ -126,13 +128,37 @@ Id to_id(const std::vector<std::uint8_t>& b) {
 
 }  // namespace
 
+Id state_root_of(std::span<const std::uint8_t> bytes) noexcept {
+    // RLP EVM block: [header, txs, uncles, ...]
+    // header: [parentHash(0), ommersHash(1), beneficiary(2), stateRoot(3), ...]
+    const auto outer = lux::node::rlp::item(bytes);
+    if (!outer || !outer->list) return kEmptyId;
+    const auto header = lux::node::rlp::item(outer->payload);
+    if (!header || !header->list) return kEmptyId;
+
+    auto rest = header->payload;
+    for (int i = 0; i < 3; ++i) {
+        const auto field = lux::node::rlp::item(rest);
+        if (!field) return kEmptyId;
+        rest = rest.subspan(field->raw.size());
+    }
+    const auto root_item = lux::node::rlp::item(rest);
+    if (!root_item || root_item->list || root_item->payload.size() != kEmptyId.size())
+        return kEmptyId;
+
+    Id root{};
+    std::copy(root_item->payload.begin(), root_item->payload.end(), root.begin());
+    return root;
+}
+
 // One block, as the far side described it. Everything about it came over the
 // wire; nothing about it is computed here, which is the point of the boundary.
 class Remote final : public Block {
 public:
     Remote(Chain& on, Id id, Id parent, std::uint64_t height, std::vector<std::uint8_t> bytes,
            std::int64_t time = 0)
-        : on_(on), id_(id), parent_(parent), height_(height), bytes_(std::move(bytes)), time_(time) {}
+        : on_(on), id_(id), parent_(parent), height_(height), bytes_(std::move(bytes)),
+          root_(state_root_of(bytes_)), time_(time) {}
 
     Id                            id() const override { return id_; }
     Id                            parent() const override { return parent_; }
@@ -140,13 +166,11 @@ public:
     std::int64_t                  time() const override { return time_; }
     std::span<const std::uint8_t> bytes() const override { return bytes_; }
 
-    // THE ROOT DOES NOT CROSS THIS BOUNDARY. Go's BlockResponse carries id,
-    // parent, bytes, height and timestamp — and no execution state root, because
-    // Go's own proposervm returns ids.Empty for it and a Go validator signs a
-    // transport binding rather than an executed one. A plugin-hosted chain
-    // therefore has to be driven with Binding::Transport; answering anything
-    // else here would be inventing a root nobody computed.
-    Id   root() const override { return kEmptyId; }
+    // Return the real post-execution EVM state root decoded from the plugin
+    // block's RLP header (kEmptyId for non-EVM chains). Engine::position()
+    // selects whether this root is bound into VotePosition.execution_state_root
+    // (Binding::Executed) or zeroed (Binding::Transport).
+    Id   root() const override { return root_; }
     bool verify() override;
     void accept() override;
     void reject() override;
@@ -156,6 +180,7 @@ private:
     Id                        id_{}, parent_{};
     std::uint64_t             height_ = 0;
     std::vector<std::uint8_t> bytes_;
+    Id                        root_{};
     std::int64_t              time_ = 0;
 };
 

@@ -362,7 +362,7 @@ target_compile_options(lux-join PRIVATE -Wall -Wextra)
 #                   and driven through a height over ZAP
 enable_testing()
 
-set(NODE_TESTS frame_reader wire_vector wire_v2 mesh_transport mesh_formation node_cluster node_liveness view_change boot_floor vote_journal sync_cert hostile_decode set_root committee chain_route env_registry archive_proxy pq_handshake pq_vector crypto_vectors run engine kms)
+set(NODE_TESTS frame_reader wire_vector wire_v2 mesh_transport mesh_formation node_cluster node_liveness view_change boot_floor vote_journal sync_cert hostile_decode set_root committee chain_route env_registry archive_proxy pq_handshake pq_vector crypto_vectors run engine kms vote_binding)
 foreach(_t ${NODE_TESTS})
     add_executable(${_t}_test test/${_t}_test.cpp)
     target_link_libraries(${_t}_test PRIVATE node)

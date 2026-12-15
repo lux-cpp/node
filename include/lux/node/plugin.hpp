@@ -114,6 +114,12 @@ struct Handler {
     std::string addr;
 };
 
+// Extract the 32-byte EVM header stateRoot (4th RLP header field: parentHash,
+// ommersHash, beneficiary, stateRoot) from a plugin block's RLP bytes. Returns
+// kEmptyId for non-EVM or malformed block bytes. Matches Go proposervm
+// ExtractEVMStateRoot and Rust plugin::state_root_of byte-for-byte.
+[[nodiscard]] Id state_root_of(std::span<const std::uint8_t> bytes) noexcept;
+
 // One block, as the far side described it: the block's own operations are calls
 // back over the link, so it holds its chain rather than any state of its own.
 class Remote;

@@ -223,15 +223,20 @@ void Peer::handle_push_query(std::span<const std::uint8_t> body) {
     if (!parent_item.list && parent_item.payload.size() == 32)
         std::copy(parent_item.payload.begin(), parent_item.payload.end(), parent_canonical_id.begin());
 
+    Id state_root{};
+    const auto& state_item = (*fields)[3];
+    if (!state_item.list && state_item.payload.size() == 32)
+        std::copy(state_item.payload.begin(), state_item.payload.end(), state_root.begin());
+
     const auto number = lux::node::rlp::u64((*fields)[8]);
     const std::uint64_t height = number.value_or(0);
 
-    cast_vote(outer_id, canonical_id, parent_canonical_id, height);
+    cast_vote(outer_id, canonical_id, parent_canonical_id, state_root, height);
     frontier_ = Frontier{outer_id, height};
 }
 
 void Peer::cast_vote(const Id& outer_id, const Id& canonical_id, const Id& parent_canonical_id,
-                     std::uint64_t height) {
+                     const Id& state_root, std::uint64_t height) {
     if (!ballot_) return;  // not told which chain/set-root to vote under yet
 
     lux::consensus::VotePosition pos{};
@@ -247,7 +252,7 @@ void Peer::cast_vote(const Id& outer_id, const Id& canonical_id, const Id& paren
     pos.parent_id              = parent_canonical_id;
     pos.canonical_id           = canonical_id;
     pos.parent_canonical_id    = parent_canonical_id;
-    pos.execution_state_root  = Id{};  // Transport binding — luxd signs Empty here, not a computed root
+    pos.execution_state_root  = ballot_->binding.effective_state_root(height, state_root);
     pos.payload_root          = Id{};
     pos.validator_set_root    = ballot_->validator_set_root;
 
