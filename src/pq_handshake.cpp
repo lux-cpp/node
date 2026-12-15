@@ -24,6 +24,15 @@
 #include <ml_dsa.h>
 #include <ml_kem.h>
 #include <openssl/mem.h>
+// aws-lc <= v1.65.0 omits ML_DSA_SUCCESS / ML_KEM_SUCCESS macros from the
+// internal headers while preserving the exact return conventions (1 for ML-DSA
+// success, 0 for ML-KEM success).
+#ifndef ML_DSA_SUCCESS
+#define ML_DSA_SUCCESS 1
+#endif
+#ifndef ML_KEM_SUCCESS
+#define ML_KEM_SUCCESS 0
+#endif
 #else
 // Legacy Go c-archive fallback (-DLUX_NODE_PQ_BACKEND=GO_LIBLUXCRYPTO).
 #include <libluxcrypto.h>
@@ -383,10 +392,12 @@ std::array<std::uint8_t, 20> Identity::node_id(const std::array<std::uint8_t, 32
     return derive_node_id(pk_, chain);
 }
 
-Outcome run_initiator(const Identity& id,
-                      const std::function<void(std::span<const std::uint8_t>)>& write_frame,
-                      const std::function<std::vector<std::uint8_t>()>& read_frame,
-                      const std::array<std::uint8_t, 32>& chain_id) {
+namespace {
+
+Outcome run_initiator_v1(const Identity& id,
+                         const std::function<void(std::span<const std::uint8_t>)>& write_frame,
+                         const std::function<std::vector<std::uint8_t>()>& read_frame,
+                         const std::array<std::uint8_t, 32>& chain_id) {
     Outcome out;
 
     // 1. Fresh ML-KEM-768 keypair for this session only (never persisted —
@@ -413,7 +424,7 @@ Outcome run_initiator(const Identity& id,
 
     // 3. Sign the prefix under the initiator context, then append the
     //    length-prefixed signature to get canonicalBytes.
-    const std::vector<std::uint8_t> sig = sign(id.secret_key(), kContextInitiator, init_prefix);
+    const std::vector<std::uint8_t> sig = sign(id.secret_key(), kContextV1Initiator, init_prefix);
     if (sig.empty()) {
         out.error = "mldsa65_sign_ctx (INIT) failed";
         return out;
@@ -490,7 +501,7 @@ Outcome run_initiator(const Identity& id,
     std::vector<std::uint8_t> resp_prefix = init_bytes;
     resp_prefix.insert(resp_prefix.end(), resp_fields.begin(), resp_fields.end());
 
-    if (!verify(resp_mldsa_pub, kContextResponder, resp_prefix, resp_sig)) {
+    if (!verify(resp_mldsa_pub, kContextV1Responder, resp_prefix, resp_sig)) {
         out.error = "responder signature failed";
         return out;
     }
@@ -529,129 +540,16 @@ Outcome run_initiator(const Identity& id,
         return out;
     }
 
-    out.ok             = true;
-    out.peer_node_id   = resp_node_id;
-    out.peer_mldsa_pub = resp_mldsa_pub;
-    out.aead_key       = key;
-    out.shared_secret  = shared_secret;
-    return out;
-}
-
-Outcome run_responder(const Identity& id,
-                      const std::function<void(std::span<const std::uint8_t>)>& write_frame,
-                      const std::function<std::vector<std::uint8_t>()>& read_frame,
-                      const std::array<std::uint8_t, 32>& chain_id) {
-    Outcome out;
-
-    // 1. Read INIT. A stranger's bytes, so every failure below is an outcome.
-    const auto init_bytes = read_frame();
-
-    std::uint8_t                 version = 0, profile = 0, scheme = 0;
-    std::array<std::uint8_t, 32> chain{};
-    std::array<std::uint8_t, 20> peer_node_id{};
-    std::vector<std::uint8_t>    peer_mldsa_pub, peer_kem_pub, peer_sig;
-    std::size_t                  prefix_len = 0;
-    try {
-        Cursor r(init_bytes);
-        version = r.u8();
-        profile = r.u8();
-        r.fixed(chain);
-        scheme = r.u8();
-        r.fixed(peer_node_id);
-        peer_mldsa_pub = r.bytes();
-        peer_kem_pub   = r.bytes();
-        // Where the signature begins is where the signed prefix ends. Read off
-        // the cursor rather than recomputed from the field widths: two ways to
-        // say the same length is one way to have them disagree.
-        prefix_len = init_bytes.size() - r.remaining();
-        peer_sig   = r.bytes();
-        if (r.remaining() != 0) { out.error = "INIT has trailing bytes"; return out; }
-    } catch (const std::exception& e) {
-        out.error = e.what();
-        return out;
-    }
-
-    // 2. Every axis and every length BEFORE the verifier runs — validateRemoteInit,
-    //    in its order and for its reason: a stranger does not get to spend this
-    //    node's ML-DSA verifier on bytes that were never going to be admitted.
-    if (version != kProtocolVersionV1) { out.error = "INIT: unexpected ProtocolVersion"; return out; }
-    if (profile != kProfileStrictPQ) { out.error = "INIT: unexpected Profile"; return out; }
-    if (chain != chain_id) { out.error = "INIT: ChainID mismatch"; return out; }
-    if (scheme != kKEMSchemeMLKEM768) { out.error = "INIT: unexpected KEMScheme"; return out; }
-    if (peer_node_id == std::array<std::uint8_t, 20>{}) { out.error = "INIT: NodeID is zero"; return out; }
-    if (peer_mldsa_pub.size() != kMLDSA65PublicKeySize) {
-        out.error = "INIT: ML-DSA public key is the wrong size";
-        return out;
-    }
-    if (peer_kem_pub.size() != kMLKEM768PublicKeySize) {
-        out.error = "INIT: KEM public key is the wrong size";
-        return out;
-    }
-    if (peer_sig.size() != kMLDSA65SignatureSize) {
-        out.error = "INIT: signature is the wrong size";
-        return out;
-    }
-    if (!verify(peer_mldsa_pub, kContextInitiator,
-                    std::span<const std::uint8_t>(init_bytes.data(), prefix_len), peer_sig)) {
-        out.error = "initiator signature failed";
-        return out;
-    }
-    if (derive_node_id(peer_mldsa_pub) != peer_node_id) {
-        out.error = "peer identity binding failed: claimed NodeID does not match its ML-DSA key";
-        return out;
-    }
-
-    // 3. Encapsulate against the initiator's KEM key. This side HOLDS the
-    //    secret rather than recovering it — the asymmetry the initiator's
-    //    decapsulate mirrors.
-    const auto encap = kem_encapsulate(peer_kem_pub);
-    if (!encap) {
-        out.error = "mlkem768_encapsulate failed";
-        return out;
-    }
-    const auto& kem_ct        = encap->ciphertext;
-    const auto& shared_secret = encap->shared_secret;
-
-    // 4. This node's own fields, signed with the WHOLE INIT in front of them.
-    const auto            me = id.node_id();
-    std::vector<std::uint8_t> fields;
-    fields.push_back(kProtocolVersionV1);
-    fields.push_back(kProfileStrictPQ);
-    fields.insert(fields.end(), chain_id.begin(), chain_id.end());
-    fields.push_back(kKEMSchemeMLKEM768);
-    fields.insert(fields.end(), me.begin(), me.end());
-    append_lp(fields, id.public_key());
-    append_lp(fields, kem_ct);
-
-    std::vector<std::uint8_t> signed_over = init_bytes;
-    signed_over.insert(signed_over.end(), fields.begin(), fields.end());
-
-    const std::vector<std::uint8_t> sig = sign(id.secret_key(), kContextResponder, signed_over);
-    if (sig.empty()) {
-        out.error = "mldsa65_sign_ctx (RESP) failed";
-        return out;
-    }
-
-    std::vector<std::uint8_t> resp_canonical = fields;
-    append_lp(resp_canonical, sig);
-    write_frame(resp_canonical);
-
-    // 5. The same binding, the same hash, the same key — read off the same two
-    //    byte strings the initiator reads them off.
-    const auto bound  = bind_transcript(init_bytes, resp_canonical, kProfileStrictPQ, chain_id,
-                                        peer_mldsa_pub, id.public_key());
-    const auto digest = transcript_hash(bound);
-
     out.ok                 = true;
-    out.peer_node_id       = peer_node_id;
-    out.peer_mldsa_pub     = peer_mldsa_pub;
-    out.aead_key           = aead_key(kKEMSchemeMLKEM768, shared_secret, digest);
+    out.peer_node_id       = resp_node_id;
+    out.peer_mldsa_pub     = resp_mldsa_pub;
+    out.aead_key           = key;
     out.shared_secret      = shared_secret;
     out.negotiated_version = kProtocolVersionV1;
     return out;
 }
 
-namespace {
+}  // namespace
 
 std::vector<std::uint8_t> channel_bound(std::span<const std::uint8_t> msg,
                                         std::span<const std::uint8_t> channel) {
@@ -662,7 +560,31 @@ std::vector<std::uint8_t> channel_bound(std::span<const std::uint8_t> msg,
     return out;
 }
 
-}  // namespace
+Outcome run_initiator(const Identity& id,
+                      const std::function<void(std::span<const std::uint8_t>)>& write_frame,
+                      const std::function<std::vector<std::uint8_t>()>& read_frame,
+                      const std::array<std::uint8_t, 32>& chain_id,
+                      std::span<const std::uint8_t> channel) {
+    HandshakeOptions opts;
+    opts.chain_id        = chain_id;
+    opts.version         = kProtocolVersionV2;
+    opts.allow_legacy_v1 = false;
+    opts.channel.assign(channel.begin(), channel.end());
+    return run_initiator_with(id, write_frame, read_frame, opts);
+}
+
+Outcome run_responder(const Identity& id,
+                      const std::function<void(std::span<const std::uint8_t>)>& write_frame,
+                      const std::function<std::vector<std::uint8_t>()>& read_frame,
+                      const std::array<std::uint8_t, 32>& chain_id,
+                      std::span<const std::uint8_t> channel) {
+    HandshakeOptions opts;
+    opts.chain_id        = chain_id;
+    opts.version         = kProtocolVersionV2;
+    opts.allow_legacy_v1 = false;
+    opts.channel.assign(channel.begin(), channel.end());
+    return run_responder_with(id, write_frame, read_frame, opts);
+}
 
 Outcome run_initiator_with(const Identity& id,
                            const std::function<void(std::span<const std::uint8_t>)>& write_frame,
@@ -674,7 +596,7 @@ Outcome run_initiator_with(const Identity& id,
             out.error = "legacy PQ handshake v1 not allowed";
             return out;
         }
-        return run_initiator(id, write_frame, read_frame, opts.chain_id);
+        return run_initiator_v1(id, write_frame, read_frame, opts.chain_id);
     }
     Outcome out;
     if (opts.version != kProtocolVersionV2) {
@@ -763,6 +685,11 @@ Outcome run_initiator_with(const Identity& id,
 
     std::vector<std::uint8_t> resp_canonical = resp_fields;
     append_lp(resp_canonical, resp_sig);
+    if (derive_node_id(resp_mldsa_pub) != resp_node_id) {
+        out.error = "peer identity binding failed: claimed NodeID does not match its ML-DSA key";
+        return out;
+    }
+
     const auto bound = bind_transcript(init_bytes, resp_canonical, kProfileStrictPQ, opts.chain_id,
                                        id.public_key(), resp_mldsa_pub);
     const auto finish_input = channel_bound(bound, opts.channel);
@@ -775,10 +702,6 @@ Outcome run_initiator_with(const Identity& id,
 
     const auto digest = transcript_hash(bound);
     const auto key    = aead_key(kKEMSchemeMLKEM768, shared_secret, digest);
-    if (derive_node_id(resp_mldsa_pub) != resp_node_id) {
-        out.error = "peer identity binding failed: claimed NodeID does not match its ML-DSA key";
-        return out;
-    }
 
     out.ok                 = true;
     out.peer_node_id       = resp_node_id;
@@ -831,7 +754,7 @@ Outcome run_responder_with(const Identity& id,
 
     const std::span<const std::uint8_t> init_prefix_span(init_bytes.data(), prefix_len);
     const bool init_verified = (version == kProtocolVersionV1)
-                                   ? verify(peer_mldsa_pub, kContextInitiator, init_prefix_span, peer_sig)
+                                   ? verify(peer_mldsa_pub, kContextV1Initiator, init_prefix_span, peer_sig)
                                    : verify(peer_mldsa_pub, kContextV2Initiator,
                                             channel_bound(init_prefix_span, opts.channel), peer_sig);
     if (!init_verified) {
@@ -863,7 +786,7 @@ Outcome run_responder_with(const Identity& id,
     signed_over.insert(signed_over.end(), fields.begin(), fields.end());
 
     const auto sig = (version == kProtocolVersionV1)
-                         ? sign(id.secret_key(), kContextResponder, signed_over)
+                         ? sign(id.secret_key(), kContextV1Responder, signed_over)
                          : sign(id.secret_key(), kContextV2Responder,
                                 channel_bound(signed_over, opts.channel));
     if (sig.empty()) {

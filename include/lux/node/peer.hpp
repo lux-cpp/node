@@ -56,6 +56,18 @@ enum class Profile : std::uint8_t {
     return p == Profile::StrictPQ || p == Profile::Fips;
 }
 
+// Canonical security profile per network ID. Mainnet (1), testnet (2),
+// devnet (3 — StrictPQ since luxfi/genesis v1.16.27 commit 8dcc494), and
+// localnet (1337) all enforce Profile::StrictPQ.
+[[nodiscard]] constexpr Profile profile_of(std::uint32_t /*network_id*/) noexcept {
+    return Profile::StrictPQ;
+}
+
+// Unwrap a single-level Tag::CompressedZstd (1) frame body into its inner
+// [inner_tag][fields...] body, bounded by peer_wire::kMessageMax + 1 and
+// rejecting nested CompressedZstd frames.
+[[nodiscard]] std::vector<std::uint8_t> unwrap_zstd_frame(std::span<const std::uint8_t> body);
+
 // What this validator votes AS, once it knows the network: which chain, and
 // the commitment to the validator set the P-chain currently enforces. Held
 // once per `Peer::connect` because node.rs's own proof reads it fresh on

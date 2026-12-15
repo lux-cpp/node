@@ -25,6 +25,8 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <vector>
 
 namespace lux::node::peer_tls {
 
@@ -67,6 +69,12 @@ public:
     // Fill `out` with exactly `out.size()` bytes, or throw `Quiet`/`Desync` —
     // see those types above. Blocks in bounded polls against `deadline`.
     void read_exact(std::span<std::uint8_t> out, std::chrono::milliseconds deadline);
+
+    // Export RFC 5705 keying material bound to this TLS 1.3 session
+    // (`SSL_export_keying_material`, no context). Used by `Peer::secure` to
+    // bind `PQHandshake V2` (`"EXPERIMENTAL lux pq handshake v2"`, 32 bytes).
+    [[nodiscard]] std::vector<std::uint8_t> export_keying_material(std::string_view label,
+                                                                   std::size_t      out_len) const;
 
     void shutdown() noexcept;
 

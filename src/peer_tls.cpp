@@ -166,4 +166,16 @@ void Connection::read_exact(std::span<std::uint8_t> out, std::chrono::millisecon
     }
 }
 
+std::vector<std::uint8_t> Connection::export_keying_material(std::string_view label,
+                                                             std::size_t      out_len) const {
+    auto* ssl = reinterpret_cast<SSL*>(ssl_);
+    if (!ssl) throw std::runtime_error("peer_tls: cannot export keying material on closed connection");
+    std::vector<std::uint8_t> out(out_len);
+    if (SSL_export_keying_material(ssl, out.data(), out.size(), label.data(), label.size(),
+                                   nullptr, 0, /*use_context=*/0) != 1) {
+        throw std::runtime_error("peer_tls: SSL_export_keying_material failed");
+    }
+    return out;
+}
+
 }  // namespace lux::node::peer_tls

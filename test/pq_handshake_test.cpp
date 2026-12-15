@@ -27,7 +27,13 @@
 // parse, so a side that folds the whole INIT back into the binding derives a
 // different key and the handshake that "succeeded" is caught here.
 
+#include "lux/node/peer.hpp"
+#include "lux/node/peer_wire.hpp"
 #include "lux/node/pq_handshake.hpp"
+
+#ifdef LUX_NODE_HAS_ZSTD
+#include <zstd.h>
+#endif
 
 #include <array>
 #include <cstdint>
@@ -139,16 +145,20 @@ std::vector<std::uint8_t> read_frame(int fd) {
 struct Responder {
     std::vector<std::uint8_t>    pk, sk;
     std::array<std::uint8_t, 32> aead{};
-    bool                          init_signature_ok = false;
+    bool                          init_signature_ok   = false;
+    bool                          finish_signature_ok = false;
     // Why this responder gave up, when it did. Empty means it did not.
     std::string                   failed;
 
     // Knobs for the refusal cases. Each one changes exactly one byte of what
     // a correct responder would say.
+    std::uint8_t                 version = pq::kProtocolVersionV2;
     std::uint8_t                 profile = pq::kProfileStrictPQ;
     std::array<std::uint8_t, 32> chain{};
+    std::vector<std::uint8_t>    channel;
     bool                         lie_about_node_id = false;
     bool                         corrupt_signature = false;
+    bool                         expect_finish     = true;
 
     Responder() {
         const auto id = pq::Identity::make();
@@ -178,7 +188,8 @@ struct Responder {
 
         init_signature_ok = pq::verify(
             init_mldsa_pub, pq::kContextInitiator,
-            std::span<const std::uint8_t>(init.data(), prefix_len), init_sig);
+            pq::channel_bound(std::span<const std::uint8_t>(init.data(), prefix_len), channel),
+            init_sig);
 
         const auto encap = pq::kem_encapsulate(init_kem_pub);
         if (!encap) throw std::runtime_error("mlkem768_encapsulate failed");
@@ -189,7 +200,7 @@ struct Responder {
         if (lie_about_node_id) node_id[0] ^= 0xFF;
 
         std::vector<std::uint8_t> fields;
-        fields.push_back(pq::kProtocolVersionV1);
+        fields.push_back(version);
         fields.push_back(profile);
         fields.insert(fields.end(), chain.begin(), chain.end());
         fields.push_back(pq::kKEMSchemeMLKEM768);
@@ -200,7 +211,8 @@ struct Responder {
         std::vector<std::uint8_t> signed_over = init;
         signed_over.insert(signed_over.end(), fields.begin(), fields.end());
 
-        std::vector<std::uint8_t> sig = pq::sign(sk, pq::kContextResponder, signed_over);
+        std::vector<std::uint8_t> sig =
+            pq::sign(sk, pq::kContextResponder, pq::channel_bound(signed_over, channel));
         if (sig.empty()) {
             failed = "pq::sign (responder) failed";
             throw std::runtime_error(failed);
@@ -210,15 +222,17 @@ struct Responder {
         std::vector<std::uint8_t> resp = fields;
         append_lp(resp, sig);
 
-        // The binding takes the RESPONSE, not the response prefixed by the
-        // INIT it answers. Getting this wrong on one side and not the other
-        // is what the key comparison below detects.
-        aead = pq::aead_key(
-            pq::kKEMSchemeMLKEM768, shared,
-            pq::transcript_hash(pq::bind_transcript(init, resp, pq::kProfileStrictPQ,
-                                                    std::array<std::uint8_t, 32>{}, init_mldsa_pub, pk)));
+        const auto bound = pq::bind_transcript(init, resp, pq::kProfileStrictPQ,
+                                               std::array<std::uint8_t, 32>{}, init_mldsa_pub, pk);
+        aead = pq::aead_key(pq::kKEMSchemeMLKEM768, shared, pq::transcript_hash(bound));
 
         write_frame(fd, resp);
+
+        if (expect_finish) {
+            const auto finish_sig = read_frame(fd);
+            finish_signature_ok = pq::verify(
+                init_mldsa_pub, pq::kContextFinish, pq::channel_bound(bound, channel), finish_sig);
+        }
     }
 };
 
@@ -261,7 +275,8 @@ struct Join {
 // One handshake against `r`, initiator on one end and `r.serve` on a thread
 // at the other. A responder that throws closes its end, so the initiator sees
 // end-of-stream at once rather than waiting out its receive timeout.
-pq::Outcome exchange(const pq::Identity& id, Responder& r) {
+pq::Outcome exchange(const pq::Identity& id, Responder& r,
+                     std::span<const std::uint8_t> initiator_channel = {}) {
     Pair p;
     Join responder{std::thread([&] {
         try {
@@ -274,7 +289,7 @@ pq::Outcome exchange(const pq::Identity& id, Responder& r) {
     try {
         out = pq::run_initiator(
             id, [&](std::span<const std::uint8_t> body) { write_frame(p.a, body); },
-            [&] { return read_frame(p.a); });
+            [&] { return read_frame(p.a); }, {}, initiator_channel);
     } catch (const std::exception& e) {
         out.ok    = false;
         out.error = e.what();
@@ -431,13 +446,17 @@ int main() {
     const auto id = pq::Identity::open(dir);
 
     {
-        Responder  r;
-        const auto out = exchange(id, r);
-        check(out.ok, std::string("the handshake completes") + (out.ok ? "" : ": " + out.error));
+        Responder r;
+        const std::vector<std::uint8_t> ch(32, 0x5A);
+        r.channel      = ch;
+        const auto out = exchange(id, r, ch);
+        check(out.ok, std::string("the V2 handshake completes") + (out.ok ? "" : ": " + out.error));
         check(r.failed.empty(), "the responder got through its own half: " +
                                     (r.failed.empty() ? std::string("no complaint") : r.failed));
         check(r.init_signature_ok,
-              "the responder verifies this node's INIT under NODE_PQ_HANDSHAKE_V1/initiator");
+              "the responder verifies this node's INIT under NODE_PQ_HANDSHAKE_V2/initiator");
+        check(r.finish_signature_ok,
+              "the responder verifies this node's 3rd FINISH frame under NODE_PQ_HANDSHAKE_V2/finish");
         check(out.peer_node_id == pq::derive_node_id(r.pk),
               "the peer NodeID returned is the one its ML-DSA key derives");
         check(out.peer_mldsa_pub == r.pk, "the peer's ML-DSA key survives the round trip intact");
@@ -447,28 +466,95 @@ int main() {
         std::printf("       peer NodeID %s\n", hex(out.peer_node_id).c_str());
     }
 
+    // Full C++ run_initiator <-> run_responder V2 exchange with 32-byte channel.
+    {
+        const auto other = pq::Identity::make();
+        const std::vector<std::uint8_t> ch(32, 0x3C);
+        Pair p;
+        pq::Outcome resp_out;
+        Join responder{std::thread([&] {
+            resp_out = pq::run_responder(
+                other, [&](std::span<const std::uint8_t> body) { write_frame(p.b, body); },
+                [&] { return read_frame(p.b); }, {}, ch);
+        })};
+        const auto init_out = pq::run_initiator(
+            id, [&](std::span<const std::uint8_t> body) { write_frame(p.a, body); },
+            [&] { return read_frame(p.a); }, {}, ch);
+        responder.t.join();
+        check(init_out.ok && resp_out.ok, "C++ run_initiator <-> run_responder V2 completes");
+        check(init_out.aead_key == resp_out.aead_key, "both sides derive identical V2 AEAD key");
+        check(init_out.peer_node_id == other.node_id() && resp_out.peer_node_id == id.node_id(),
+              "both sides bind each other's ML-DSA NodeID");
+    }
+
+    // Strict V1 (0x01) downgrade refusal on BOTH initiator and responder sides.
+    {
+        Responder r;
+        r.version       = 0x01;
+        r.expect_finish = false;
+        const auto out  = exchange(id, r);
+        check(!out.ok, "initiator refuses V1 (0x01) RESP downgrade: " + out.error);
+    }
+    {
+        const auto other = pq::Identity::make();
+        Pair p;
+        Join v1_client{std::thread([&] {
+            std::vector<std::uint8_t> init_v1;
+            init_v1.push_back(0x01);  // V1 downgraded version byte
+            init_v1.push_back(pq::kProfileStrictPQ);
+            init_v1.insert(init_v1.end(), 32, 0);
+            init_v1.push_back(pq::kKEMSchemeMLKEM768);
+            const auto nid = id.node_id();
+            init_v1.insert(init_v1.end(), nid.begin(), nid.end());
+            append_lp(init_v1, id.public_key());
+            std::vector<std::uint8_t> dummy_kem(pq::kMLKEM768PublicKeySize, 0x11);
+            append_lp(init_v1, dummy_kem);
+            std::vector<std::uint8_t> dummy_sig(pq::kMLDSA65SignatureSize, 0x22);
+            append_lp(init_v1, dummy_sig);
+            write_frame(p.a, init_v1);
+        })};
+        const auto out = pq::run_responder(
+            other, [&](std::span<const std::uint8_t> body) { write_frame(p.b, body); },
+            [&] { return read_frame(p.b); });
+        check(!out.ok, "responder refuses V1 (0x01) INIT downgrade: " + out.error);
+    }
+
+    // Channel binding mismatch MUST fail.
+    {
+        Responder r;
+        r.channel       = std::vector<std::uint8_t>(32, 0xAA);
+        r.expect_finish = false;
+        const std::vector<std::uint8_t> other_ch(32, 0xBB);
+        const auto out = exchange(id, r, other_ch);
+        check(!out.ok, "mismatched TLS channel exporter is refused: " + out.error);
+    }
+
     // Each refusal below is a byte a hostile or misconfigured peer controls.
     {
         Responder r;
-        r.profile      = 0x02;  // peer.ProfilePermissive
-        const auto out = exchange(id, r);
+        r.profile       = 0x02;  // peer.ProfilePermissive
+        r.expect_finish = false;
+        const auto out  = exchange(id, r);
         check(!out.ok, "a responder answering with another profile is refused: " + out.error);
     }
     {
         Responder r;
-        r.chain[0]     = 0x01;
-        const auto out = exchange(id, r);
+        r.chain[0]      = 0x01;
+        r.expect_finish = false;
+        const auto out  = exchange(id, r);
         check(!out.ok, "a responder answering for another chain is refused: " + out.error);
     }
     {
         Responder r;
         r.lie_about_node_id = true;
+        r.expect_finish     = false;
         const auto out      = exchange(id, r);
         check(!out.ok, "a NodeID its own key does not derive is refused: " + out.error);
     }
     {
         Responder r;
         r.corrupt_signature = true;
+        r.expect_finish     = false;
         const auto out      = exchange(id, r);
         check(!out.ok, "one flipped signature bit is refused: " + out.error);
     }
@@ -480,7 +566,7 @@ int main() {
         Join responder{std::thread([&] {
             try {
                 (void)read_frame(p.b);
-                const std::vector<std::uint8_t> stub{pq::kProtocolVersionV1, pq::kProfileStrictPQ};
+                const std::vector<std::uint8_t> stub{pq::kProtocolVersionV2, pq::kProfileStrictPQ};
                 write_frame(p.b, stub);
             } catch (...) {
                 ::shutdown(p.b, SHUT_RDWR);
@@ -498,6 +584,60 @@ int main() {
         check(!out.ok && out.error.rfind("escaped:", 0) != 0,
               "a truncated RESP is an outcome, not an exception: " + out.error);
     }
+
+    // Devnet (3) StrictPQ convergence (matching Go genesis v1.16.27 8dcc494).
+    std::printf("\nStrictPQ network profile convergence (including devnet 3):\n");
+    {
+        using lux::node::peer::Profile;
+        using lux::node::peer::profile_of;
+        check(profile_of(1) == Profile::StrictPQ, "mainnet (1) is Profile::StrictPQ");
+        check(profile_of(2) == Profile::StrictPQ, "testnet (2) is Profile::StrictPQ");
+        check(profile_of(3) == Profile::StrictPQ, "devnet (3) is Profile::StrictPQ (genesis v1.16.27)");
+        check(profile_of(1337) == Profile::StrictPQ, "localnet (1337) is Profile::StrictPQ");
+    }
+
+#ifdef LUX_NODE_HAS_ZSTD
+    // Tag::CompressedZstd (1) frame decompression + nested refusal.
+    std::printf("\nTag::CompressedZstd (1) frame decompression:\n");
+    {
+        namespace pw = lux::node::peer_wire;
+        pw::Writer inner_w;
+        inner_w.u32(100);
+        inner_w.u32(0);
+        const auto inner_framed = inner_w.frame(pw::Tag::Pong);
+        // Strip the 4-byte length prefix so inner_body is [Tag::Pong][u32(100)][u32(0)].
+        const std::vector<std::uint8_t> inner_body(inner_framed.begin() + 4, inner_framed.end());
+
+        std::vector<std::uint8_t> compressed(ZSTD_compressBound(inner_body.size()));
+        const std::size_t csize =
+            ZSTD_compress(compressed.data(), compressed.size(), inner_body.data(), inner_body.size(), 1);
+        check(!ZSTD_isError(csize), "zstd compresses inner Pong body");
+        compressed.resize(csize);
+
+        pw::Writer outer_w;
+        outer_w.bytes(compressed);
+        const auto outer_framed = outer_w.frame(pw::Tag::CompressedZstd);
+        const std::vector<std::uint8_t> outer_body(outer_framed.begin() + 4, outer_framed.end());
+
+        const auto unwrapped = lux::node::peer::unwrap_zstd_frame(outer_body);
+        check(unwrapped == inner_body, "unwrap_zstd_frame recovers exact inner [tag][body]");
+
+        // Nested CompressedZstd MUST be refused (single-level only).
+        std::vector<std::uint8_t> double_c(ZSTD_compressBound(outer_body.size()));
+        const std::size_t dcsize =
+            ZSTD_compress(double_c.data(), double_c.size(), outer_body.data(), outer_body.size(), 1);
+        double_c.resize(dcsize);
+        pw::Writer dbl_w;
+        dbl_w.bytes(double_c);
+        const auto dbl_framed = dbl_w.frame(pw::Tag::CompressedZstd);
+        const std::vector<std::uint8_t> dbl_body(dbl_framed.begin() + 4, dbl_framed.end());
+        bool rejected_nested = false;
+        try {
+            (void)lux::node::peer::unwrap_zstd_frame(dbl_body);
+        } catch (const std::exception&) { rejected_nested = true; }
+        check(rejected_nested, "nested CompressedZstd frame is strictly refused");
+    }
+#endif
 
     // The identity is the node's, not the session's: a second open of the
     // same directory is the same validator.
