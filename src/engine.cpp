@@ -7,6 +7,7 @@
 #include "lux/node/vote_journal.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <fstream>
 #include <mutex>
@@ -15,8 +16,29 @@
 
 namespace lux::node {
 
+const char* binding_name(Binding b) noexcept {
+    return b == Binding::Executed ? "executed" : "transport";
+}
+
+std::optional<Binding> parse_binding(std::string_view text) noexcept {
+    while (!text.empty() && std::isspace(static_cast<unsigned char>(text.front())))
+        text.remove_prefix(1);
+    while (!text.empty() && std::isspace(static_cast<unsigned char>(text.back())))
+        text.remove_suffix(1);
+    std::string lower;
+    lower.reserve(text.size());
+    for (char c : text) lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    if (lower.empty() || lower == "transport") return Binding::Transport;
+    if (lower == "executed") return Binding::Executed;
+    return std::nullopt;
+}
+
 Engine::Engine(std::unique_ptr<VM> vm, Node2Host& host, std::mutex& guard,
                Binding binding, Id set_root, std::filesystem::path cert_dir)
+    : Engine(std::move(vm), host, guard, BindingPolicy{binding, std::nullopt}, set_root, std::move(cert_dir)) {}
+
+Engine::Engine(std::unique_ptr<VM> vm, Node2Host& host, std::mutex& guard,
+               BindingPolicy binding, Id set_root, std::filesystem::path cert_dir)
     : vm_(std::move(vm)), host_(host), guard_(guard),
       binding_(binding), set_root_(set_root), cert_dir_(std::move(cert_dir)) {
     if (!cert_dir_.empty()) std::filesystem::create_directories(cert_dir_);
@@ -39,13 +61,9 @@ lux::consensus::VotePosition Engine::position(const Block& b) const {
     pos.canonical_id        = b.id();
     pos.parent_canonical_id = b.parent();
 
-    // The axis this whole exercise is about. Under Executed it carries the root
-    // THIS node's execution produced, so a divergent EVM cannot hide. Under
-    // Transport it stays empty, because that is the message luxd signs — a Go
-    // voter does not execute the block it votes on, and a C++ node that binds
-    // the root there produces a message Go drops rather than disputes.
-    if (binding_ == Binding::Executed)
-        pos.execution_state_root = b.root();
+    // Under Executed (or at/after executed_at_height), bind execution_state_root
+    // to the block's post-execution state root; under Transport leave it empty.
+    pos.execution_state_root = binding_.effective_state_root(b.height(), b.root());
 
     // payload_root stays empty either way, and deliberately so. It would have to
     // be a transactions root every implementation computes identically, and

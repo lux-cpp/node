@@ -158,10 +158,13 @@ int main(int argc, char** argv) {
                 if (header && header->size() > 3) {
                     const auto root = lux::node::rlp::word((*header)[3]);
                     check(root.has_value(), "and its bytes carry a 32-byte state root");
-                    if (root)
+                    if (root) {
+                        check(got->root() == *root,
+                              "and Remote::root() exposes that exact executed state root");
                         std::printf("        state root %s\n",
                                     hex(std::span<const std::uint8_t>(root->data(), root->size()))
                                         .c_str());
+                    }
                 }
             }
         }

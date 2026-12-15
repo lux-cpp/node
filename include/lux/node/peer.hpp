@@ -20,6 +20,7 @@
 #pragma once
 
 #include "lux/consensus/quorum_cert_engine.hpp"  // Id
+#include "lux/node/engine.hpp"                   // BindingPolicy
 #include "lux/node/peer_tls.hpp"
 #include "lux/node/pq_handshake.hpp"
 #include "lux/node/staking.hpp"
@@ -60,8 +61,9 @@ enum class Profile : std::uint8_t {
 // once per `Peer::connect` because node.rs's own proof reads it fresh on
 // every dial — a stale root would sign for a set no longer in force.
 struct Ballot {
-    Id chain_id{};
-    Id validator_set_root{};
+    Id            chain_id{};
+    Id            validator_set_root{};
+    BindingPolicy binding = BindingPolicy::transport();
 };
 
 // One height this peer has told luxd it prefers/accepts, for Chits replies.
@@ -151,7 +153,7 @@ private:
     void read_frame_dispatch(std::chrono::milliseconds deadline);
     void handle_push_query(std::span<const std::uint8_t> body);
     void cast_vote(const Id& outer_id, const Id& canonical_id, const Id& parent_canonical_id,
-                  std::uint64_t height);
+                   const Id& state_root, std::uint64_t height);
 
     peer_tls::Connection      conn_;
     const staking::Identity*  id_;

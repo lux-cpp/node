@@ -161,6 +161,7 @@ void print_usage(FILE* out, const char* prog) {
         "             [--genesis-file PATH] --committee FILE --peers a:p,b:p,... [--data DIR]\n"
         "             [--rpc-port R] [--rpc-host H] [--mesh-host H] [--deadline-ms D]\n"
         "             [--blocks B] [--archive-rpc URL] [--import-chain-data PATH] [--vm PATH]\n"
+        "             [--vote-binding <transport|executed>] [--executed-binding-height H]\n"
         "             [--staking-kms-endpoint URL --staking-kms-secret-path PATH\n"
         "              --staking-kms-credentials-file FILE [--staking-kms-iam-endpoint URL]\n"
         "              [--staking-kms-env ENV]]\n"
@@ -347,6 +348,29 @@ int run(std::span<const Spec> specs, int argc, char** argv) {
     const auto        eth            = spec->chain;
     const std::string committee_path = arg_str(argc, argv, "--committee", "");
     const std::string peer_list      = arg_str(argc, argv, "--peers", "");
+    const std::string binding_arg    = arg_str(argc, argv, "--vote-binding", "transport");
+    const auto        parsed_binding = parse_binding(binding_arg);
+    if (!parsed_binding) {
+        std::fprintf(stderr,
+                     "%s: unknown --vote-binding %s (expected transport or executed)\n",
+                     prog, binding_arg.c_str());
+        return 2;
+    }
+    BindingPolicy vote_binding{*parsed_binding, std::nullopt};
+    if (has_flag(argc, argv, "--executed-binding-height")) {
+        const std::string h_str = arg_str(argc, argv, "--executed-binding-height", "");
+        if (h_str.empty() || h_str[0] == '-') {
+            std::fprintf(stderr, "%s: --executed-binding-height requires a non-negative integer\n", prog);
+            return 2;
+        }
+        char* end = nullptr;
+        const unsigned long long h_val = std::strtoull(h_str.c_str(), &end, 10);
+        if (end == h_str.c_str() || *end != '\0') {
+            std::fprintf(stderr, "%s: invalid --executed-binding-height %s\n", prog, h_str.c_str());
+            return 2;
+        }
+        vote_binding.executed_at_height = static_cast<std::uint64_t>(h_val);
+    }
     if (!publish && (committee_path.empty() || peer_list.empty())) {
         print_usage(stderr, prog);
         return 2;
@@ -744,10 +768,7 @@ int run(std::span<const Spec> specs, int argc, char** argv) {
                 static_cast<unsigned long long>(two_thirds_stake_floor(total_stake)));
     std::fflush(stdout);
 
-    // Transport, as luxd votes: a plugin's block does not hand its host the
-    // root it executed to, so the vote binds the block and the plugin's own
-    // verify is what refuses a block that does not execute.
-    Engine engine(std::move(chainp), host, rpc.guard(), Binding::Transport, set_root,
+    Engine engine(std::move(chainp), host, rpc.guard(), vote_binding, set_root,
                   std::filesystem::path(with.data_dir) / "certs");
 
     // ── catching up (sync.hpp) ──────────────────────────────────────────────
