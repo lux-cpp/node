@@ -58,6 +58,9 @@ private:
     std::size_t   squeeze_pos_ = 0;
 };
 
+// SHA3-256(data, out) — FIPS 202 §6.1, 32-byte digest (domain suffix 0x06, rate 136).
+void sha3_256(std::span<const std::uint8_t> data, std::span<std::uint8_t, 32> out) noexcept;
+
 // SHAKE256(data, out) — FIPS 202 §6.2, arbitrary-length output.
 void shake256(std::span<const std::uint8_t> data, std::span<std::uint8_t> out) noexcept;
 

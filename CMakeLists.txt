@@ -285,8 +285,10 @@ add_library(node STATIC
     src/keccak.cpp        # SHAKE256/cSHAKE256 and the SP 800-185 encodings under them
     src/pq_handshake.cpp  # ML-DSA-65 identity + ML-KEM-768 session, the strict-PQ link
     src/wire_v2.cpp       # canonical wire_v2 ZAP/PQ validator wire codec + ChaCha20-Poly1305 AEAD
-    src/peer.cpp)         # the p2p Handshake/PushQuery/vote path to a live luxd
+    src/peer.cpp          # the p2p Handshake/PushQuery/vote path to a live luxd
+    src/vm_abi_v1.cpp)    # HIP-1484 hanzo_vm_abi_v1 C ABI + deterministic WASM + in-process cevm
 target_include_directories(node PUBLIC include "${ZAP_DIR}")
+target_include_directories(node PRIVATE "${CEVM_DIR}/bin/cevm" "${CEVM_DIR}/lib/evm" "${CEVM_DIR}/include")
 target_link_libraries(node PUBLIC consensus Threads::Threads awslc_ssl)
 if(_pq_resolved STREQUAL "LUXCPP_CRYPTO")
   target_compile_definitions(node PUBLIC LUX_NODE_PQ_LUXCPP_CRYPTO=1)
@@ -381,6 +383,21 @@ target_compile_options(plugin_test PRIVATE -Wall -Wextra)
 add_dependencies(plugin_test cevm-bin)
 add_test(NAME plugin COMMAND plugin_test $<TARGET_FILE:cevm-bin>)
 set_tests_properties(plugin PROPERTIES LABELS node)
+
+# Reference C99 shared-library VM plugin exporting hanzo_vm_abi_v1_entry,
+# loaded via dlopen in vm_abi_v1_test alongside the deterministic WASM host
+# and in-process cevm HVM1 adapter.
+add_library(hanzo_vm_ref_v1 SHARED test/ref_vm_v1.c)
+target_include_directories(hanzo_vm_ref_v1 PRIVATE include)
+set_target_properties(hanzo_vm_ref_v1 PROPERTIES C_STANDARD 99 C_STANDARD_REQUIRED ON)
+
+add_executable(vm_abi_v1_test test/vm_abi_v1_test.cpp)
+target_link_libraries(vm_abi_v1_test PRIVATE node)
+target_include_directories(vm_abi_v1_test PRIVATE "${CEVM_DIR}/bin/cevm" "${CEVM_DIR}/lib/evm" "${CEVM_DIR}/include")
+target_compile_options(vm_abi_v1_test PRIVATE -Wall -Wextra)
+add_dependencies(vm_abi_v1_test hanzo_vm_ref_v1)
+add_test(NAME vm_abi_v1 COMMAND vm_abi_v1_test $<TARGET_FILE:hanzo_vm_ref_v1>)
+set_tests_properties(vm_abi_v1 PROPERTIES LABELS node)
 
 # The committee test reads REAL FILES — the same files the Rust node reads, so
 # "both accept this" is a fact about one artifact rather than about two string
