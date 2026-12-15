@@ -176,6 +176,8 @@ struct KemEncapsulation {
 };
 [[nodiscard]] std::optional<KemEncapsulation> kem_encapsulate(
     std::span<const std::uint8_t> peer_kem_pub);
+[[nodiscard]] std::optional<std::array<std::uint8_t, 32>> kem_decapsulate(
+    std::span<const std::uint8_t> kem_sk, std::span<const std::uint8_t> ciphertext);
 
 // What a completed handshake proves and produces. `ok == false` means the
 // link must be dropped — there is no partial-trust state in this protocol.

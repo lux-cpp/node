@@ -171,21 +171,80 @@ set(CEVM_TESTING      OFF CACHE BOOL "" FORCE)
 add_subdirectory("${CEVM_DIR}" cevm-build EXCLUDE_FROM_ALL)
 
 # ── node — the NEW host library (the only compiled unit; the rest is header-only)
-# Post-quantum ML-DSA-65 + ML-KEM-768 backend:
-#   ON  (default): pure C/C++ via AWS-LC's formally verified mldsa-native /
-#                  mlkem-native already linked in awslc_crypto — zero Go runtime,
-#                  zero libluxcrypto.a c-archive dependency.
-#   OFF (legacy):  Go c-archive libluxcrypto.a (`make dist` in luxfi/crypto).
-option(LUX_NODE_NATIVE_PQ "Use native AWS-LC ML-DSA-65 + ML-KEM-768 instead of Go libluxcrypto.a" ON)
-if(LUX_NODE_NATIVE_PQ)
+# Post-quantum ML-DSA-65 + ML-KEM-768 backend selection:
+#   LUX_NODE_PQ_BACKEND = AUTO (default) | LUXCPP_CRYPTO | AWSLC | GO_LIBLUXCRYPTO
+#   - LUXCPP_CRYPTO: native C/C++ luxcpp/crypto (mldsa + mlkem PQClean C ABI,
+#                    zero Go runtime archive). Auto-selected when adjacent
+#                    luxcpp/crypto has include/lux/crypto/pq_cabi.h and built
+#                    mldsa/libmldsa.a + mlkem/libmlkem.a (or when pointed at via
+#                    -DLUXCPP_CRYPTO_DIR / -DLUXCPP_CRYPTO_BUILD_DIR).
+#   - AWSLC:         native C/C++ via AWS-LC mldsa-native / mlkem-native
+#                    (clean fallback when luxcpp/crypto is not adjacent).
+#   - GO_LIBLUXCRYPTO: legacy Go c-archive libluxcrypto.a (-DLUX_NODE_NATIVE_PQ=OFF).
+option(LUX_NODE_NATIVE_PQ "Use native C/C++ ML-DSA-65 + ML-KEM-768 instead of Go libluxcrypto.a" ON)
+set(LUX_NODE_PQ_BACKEND "AUTO" CACHE STRING "PQ backend: AUTO | LUXCPP_CRYPTO | AWSLC | GO_LIBLUXCRYPTO")
+set(LUXCPP_CRYPTO_DIR       "" CACHE PATH "luxcpp/crypto source tree (has include/lux/crypto/pq_cabi.h)")
+set(LUXCPP_CRYPTO_BUILD_DIR "" CACHE PATH "luxcpp/crypto build dir (has mldsa/libmldsa.a and mlkem/libmlkem.a)")
+
+set(_pq_resolved "${LUX_NODE_PQ_BACKEND}")
+if(_pq_resolved STREQUAL "AUTO" AND NOT LUX_NODE_NATIVE_PQ)
+  set(_pq_resolved "GO_LIBLUXCRYPTO")
+endif()
+
+if(_pq_resolved STREQUAL "AUTO" OR _pq_resolved STREQUAL "LUXCPP_CRYPTO")
+  if(NOT LUXCPP_CRYPTO_DIR)
+    find_checkout(LUXCPP_CRYPTO_DIR "include/lux/crypto/pq_cabi.h"
+      "${LUXCPP_ROOT}/crypto"
+      "${CMAKE_SOURCE_DIR}/../../luxcpp/crypto"
+      "${CMAKE_SOURCE_DIR}/../luxcpp/crypto")
+  endif()
+  if(NOT LUXCPP_CRYPTO_BUILD_DIR AND LUXCPP_CRYPTO_DIR)
+    find_checkout(LUXCPP_CRYPTO_BUILD_DIR "mldsa/libmldsa.a"
+      "${LUXCPP_CRYPTO_DIR}/build"
+      "${LUXCPP_CRYPTO_DIR}/build/Release")
+  endif()
+  if(LUXCPP_CRYPTO_DIR AND EXISTS "${LUXCPP_CRYPTO_DIR}/include/lux/crypto/pq_cabi.h" AND
+     LUXCPP_CRYPTO_BUILD_DIR AND
+     EXISTS "${LUXCPP_CRYPTO_BUILD_DIR}/mldsa/libmldsa.a" AND
+     EXISTS "${LUXCPP_CRYPTO_BUILD_DIR}/mldsa/libmldsa_cpu.a" AND
+     EXISTS "${LUXCPP_CRYPTO_BUILD_DIR}/mlkem/libmlkem.a" AND
+     EXISTS "${LUXCPP_CRYPTO_BUILD_DIR}/mlkem/libmlkem_cpu.a")
+    set(_pq_resolved "LUXCPP_CRYPTO")
+  elseif(_pq_resolved STREQUAL "LUXCPP_CRYPTO")
+    message(FATAL_ERROR
+      "node: LUX_NODE_PQ_BACKEND=LUXCPP_CRYPTO requested, but native luxcpp/crypto "
+      "pq_cabi.h and mldsa/mlkem archives were not found. Set -DLUXCPP_CRYPTO_DIR=... "
+      "and -DLUXCPP_CRYPTO_BUILD_DIR=..., or use -DLUX_NODE_PQ_BACKEND=AWSLC.")
+  else()
+    set(_pq_resolved "AWSLC")
+  endif()
+endif()
+
+if(_pq_resolved STREQUAL "LUXCPP_CRYPTO")
+  message(STATUS "node: pq backend  = luxcpp/crypto native C/C++ (${LUXCPP_CRYPTO_BUILD_DIR}, no Go archive)")
+  add_library(luxcpp_mldsa_cpu STATIC IMPORTED)
+  set_target_properties(luxcpp_mldsa_cpu PROPERTIES IMPORTED_LOCATION "${LUXCPP_CRYPTO_BUILD_DIR}/mldsa/libmldsa_cpu.a")
+  add_library(luxcpp_mldsa STATIC IMPORTED)
+  set_target_properties(luxcpp_mldsa PROPERTIES
+    IMPORTED_LOCATION "${LUXCPP_CRYPTO_BUILD_DIR}/mldsa/libmldsa.a"
+    INTERFACE_LINK_LIBRARIES luxcpp_mldsa_cpu
+    INTERFACE_INCLUDE_DIRECTORIES "${LUXCPP_CRYPTO_DIR}/include")
+  add_library(luxcpp_mlkem_cpu STATIC IMPORTED)
+  set_target_properties(luxcpp_mlkem_cpu PROPERTIES IMPORTED_LOCATION "${LUXCPP_CRYPTO_BUILD_DIR}/mlkem/libmlkem_cpu.a")
+  add_library(luxcpp_mlkem STATIC IMPORTED)
+  set_target_properties(luxcpp_mlkem PROPERTIES
+    IMPORTED_LOCATION "${LUXCPP_CRYPTO_BUILD_DIR}/mlkem/libmlkem.a"
+    INTERFACE_LINK_LIBRARIES luxcpp_mlkem_cpu
+    INTERFACE_INCLUDE_DIRECTORIES "${LUXCPP_CRYPTO_DIR}/include")
+elseif(_pq_resolved STREQUAL "AWSLC")
   if(NOT EXISTS "${AWSLC_SRC}/crypto/fipsmodule/ml_dsa/ml_dsa.h" OR
      NOT EXISTS "${AWSLC_SRC}/crypto/fipsmodule/ml_kem/ml_kem.h")
     message(FATAL_ERROR
-      "node: LUX_NODE_NATIVE_PQ=ON requires AWS-LC with ML-DSA-65 and ML-KEM-768 "
+      "node: AWS-LC PQ backend requires ML-DSA-65 and ML-KEM-768 "
       "headers under ${AWSLC_SRC}/crypto/fipsmodule/{ml_dsa,ml_kem}.")
   endif()
   message(STATUS "node: pq backend  = AWS-LC native C/C++ (ML-DSA-65 + ML-KEM-768, no Go archive)")
-else()
+elseif(_pq_resolved STREQUAL "GO_LIBLUXCRYPTO")
   find_checkout(_luxcrypto "libluxcrypto.a"
     "${CMAKE_SOURCE_DIR}/../../lux/crypto/dist"
     "${CMAKE_SOURCE_DIR}/../lux/crypto/dist"
@@ -199,8 +258,10 @@ else()
   else()
     message(FATAL_ERROR
       "node: no libluxcrypto.a. Build it with `make dist` in luxfi/crypto, set "
-      "LUX_LIB_DIR, or configure with -DLUX_NODE_NATIVE_PQ=ON (default).")
+      "LUX_LIB_DIR, or configure with -DLUX_NODE_PQ_BACKEND=AUTO (default).")
   endif()
+else()
+  message(FATAL_ERROR "node: unknown LUX_NODE_PQ_BACKEND='${_pq_resolved}'")
 endif()
 
 add_library(node STATIC
@@ -224,7 +285,10 @@ add_library(node STATIC
     src/peer.cpp)         # the p2p Handshake/PushQuery/vote path to a live luxd
 target_include_directories(node PUBLIC include "${ZAP_DIR}")
 target_link_libraries(node PUBLIC consensus Threads::Threads awslc_ssl)
-if(LUX_NODE_NATIVE_PQ)
+if(_pq_resolved STREQUAL "LUXCPP_CRYPTO")
+  target_compile_definitions(node PUBLIC LUX_NODE_PQ_LUXCPP_CRYPTO=1)
+  target_link_libraries(node PUBLIC luxcpp_mldsa luxcpp_mlkem)
+elseif(_pq_resolved STREQUAL "AWSLC")
   target_compile_definitions(node PUBLIC LUX_NODE_NATIVE_PQ=1)
   target_include_directories(node PRIVATE
     "${AWSLC_SRC}/crypto/fipsmodule/ml_dsa"
@@ -295,7 +359,7 @@ target_compile_options(lux-join PRIVATE -Wall -Wextra)
 #                   and driven through a height over ZAP
 enable_testing()
 
-set(NODE_TESTS frame_reader wire_vector mesh_transport mesh_formation node_cluster node_liveness view_change boot_floor hostile_decode set_root committee chain_route env_registry archive_proxy pq_handshake pq_vector run engine kms)
+set(NODE_TESTS frame_reader wire_vector mesh_transport mesh_formation node_cluster node_liveness view_change boot_floor hostile_decode set_root committee chain_route env_registry archive_proxy pq_handshake pq_vector crypto_vectors run engine kms)
 foreach(_t ${NODE_TESTS})
     add_executable(${_t}_test test/${_t}_test.cpp)
     target_link_libraries(${_t}_test PRIVATE node)
@@ -324,6 +388,8 @@ target_compile_definitions(committee_test PRIVATE
 # Same discipline for the link: the vector is a file, and it came off a wire
 # with a Go node at the other end of it.
 target_compile_definitions(pq_vector_test PRIVATE
+  PQ_VECTORS="${CMAKE_CURRENT_SOURCE_DIR}/test/pq")
+target_compile_definitions(crypto_vectors_test PRIVATE
   PQ_VECTORS="${CMAKE_CURRENT_SOURCE_DIR}/test/pq")
 
 # Apply NODE_SANITIZE to node's own targets only (the consensus subdir scopes
