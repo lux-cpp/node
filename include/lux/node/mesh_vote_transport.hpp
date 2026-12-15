@@ -38,6 +38,7 @@
 #include "lux/consensus/node.hpp"            // VoteTransport, SignedVote
 #include "lux/consensus/zap/vote_codec.hpp"  // encode_vote/decode_vote, kVoteMsgType
 #include "lux/node/frame_reader.hpp"
+#include "lux/node/wire_v2.hpp"
 #include "lux/zap/wire.hpp"                    // write_frame_locked, strip_flags
 
 #include <csignal>
@@ -83,19 +84,22 @@ inline constexpr std::uint8_t kBlockMsgType = 0x13;
 // a block only when more seats than can be faulty gave the same bytes.
 inline constexpr std::uint8_t kSyncAskMsgType  = 0x14;
 inline constexpr std::uint8_t kSyncGiveMsgType = 0x15;
+// Unified canonical wire_v2 ZAP consensus message IDs (shared byte-for-byte
+// across Go, Rust, and C++; zero collision with luxfi/api/zap service bands).
+inline constexpr std::uint8_t kWireV2AskMsgType      = wire_v2::kMsgAsk;       // 57
+inline constexpr std::uint8_t kWireV2AnswerMsgType   = wire_v2::kMsgAnswer;    // 57 | 0x80
+inline constexpr std::uint8_t kWireV2TxMsgType       = wire_v2::kMsgTx;        // 58
+inline constexpr std::uint8_t kWireV2ProposalMsgType = wire_v2::kMsgProposal;  // 59
+inline constexpr std::uint8_t kWireV2VoteMsgType     = wire_v2::kMsgVote;      // 62
+inline constexpr std::uint8_t kWireV2GreetingMsgType = wire_v2::kMsgGreeting;  // 63
+
 // A link whose seat was not proven — the tests' bare sockets.
 inline constexpr std::uint32_t kNoSeat = 0xffffffffu;
 
-// What one frame on this link may carry. A vote is 188 bytes; a transaction is
-// the large one, and this is the bound a hostile peer is held to. It is stated
-// as the LINK's cap rather than any one message's, because the reader that
-// enforces it sees frames, not meanings.
-//
-// 128 KiB is chosen against what actually rides here: it is past any signed
-// transaction (Ethereum's own relay limit is 128 KiB) and far under ZAP's 16 MiB
-// ceiling, so a peer that opens a socket and announces an enormous frame is
-// refused at the header instead of being allocated for.
-inline constexpr std::uint32_t kMaxMeshFrame = 128u * 1024u;
+// Canonical wire_v2 link frame cap: 2 MiB block payload + 3326-byte ML-DSA-65
+// signed proposal header (2,100,478 bytes), matching Go and Rust byte-for-byte
+// and sitting well under ZAP's 16 MiB ceiling.
+inline constexpr std::uint32_t kMaxMeshFrame = wire_v2::kLinkMax;
 
 // A peer that hangs up must not kill this validator. Writing to a closed TCP peer
 // raises SIGPIPE, whose default disposition is process death — so any peer could
@@ -135,7 +139,14 @@ public:
     // Register one connected peer stream socket. Called once per peer during mesh
     // setup, by the single setup thread — no locking needed.
     void add_peer(int fd, std::uint32_t seat = kNoSeat) {
-        peers_.push_back(std::make_unique<Peer>(fd, seat));
+        peers_.push_back(std::make_unique<Peer>(fd, seat, nullptr));
+    }
+
+    // Register one connected peer with a negotiated wire_v2 ChaCha20-Poly1305
+    // AEAD sealer. Outbound frames are sealed and inbound frames are opened
+    // transparently; any AEAD authentication failure evicts the peer.
+    void add_peer_sealed(int fd, std::uint32_t seat, std::unique_ptr<wire_v2::Sealer> sealer) {
+        peers_.push_back(std::make_unique<Peer>(fd, seat, std::move(sealer)));
     }
     // Whether a link to `seat` is open now. An evicted seat is free again, which
     // is how the mesh knows whom to re-link.
@@ -150,13 +161,15 @@ public:
     // here.
     void on(std::uint8_t type, Sink h) { sinks_[lux::zap::strip_flags(type)] = std::move(h); }
     void on(std::uint8_t type, SeatSink h) { seat_sinks_[lux::zap::strip_flags(type)] = std::move(h); }
+    // Register a handler keyed by the exact raw ZAP type byte (preserving the
+    // response/error flag bits, e.g. kWireV2AskMsgType=57 vs kWireV2AnswerMsgType=57|0x80).
+    void on_raw(std::uint8_t raw_type, SeatSink h) { raw_seat_sinks_[raw_type] = std::move(h); }
     // Send one framed payload to one seat. False when no link to it is open.
     bool send(std::uint32_t seat, std::uint8_t type, const std::vector<std::uint8_t>& payload) {
         for (std::size_t i = 0; i < peers_.size(); ++i) {
             Peer& p = *peers_[i];
             if (p.seat != seat) continue;
-            if (lux::zap::write_frame_locked(p.fd, p.wmu, type, payload.data(), payload.size()))
-                return true;
+            if (write_peer(p, type, payload)) return true;
             drop(i);
             return false;
         }
@@ -169,7 +182,7 @@ public:
     void gossip(std::uint8_t type, const std::vector<std::uint8_t>& payload) {
         for (std::size_t i = 0; i < peers_.size();) {
             Peer& p = *peers_[i];
-            if (lux::zap::write_frame_locked(p.fd, p.wmu, type, payload.data(), payload.size())) {
+            if (write_peer(p, type, payload)) {
                 ++i;
                 continue;
             }
@@ -187,10 +200,10 @@ public:
         const std::vector<std::uint8_t> payload = lux::consensus::zap::encode_vote(v);
         for (std::size_t i = 0; i < peers_.size();) {
             Peer& p = *peers_[i];
-            const bool sent = lux::zap::write_frame_locked(p.fd, p.wmu,
-                                                           lux::consensus::zap::kVoteMsgType,
-                                                           payload.data(), payload.size());
-            if (sent) { ++i; continue; }
+            if (write_peer(p, lux::consensus::zap::kVoteMsgType, payload)) {
+                ++i;
+                continue;
+            }
             drop(i);  // the socket will not take our vote — that peer is gone
         }
     }
@@ -202,9 +215,23 @@ public:
         for (std::size_t i = 0; i < peers_.size();) {
             Peer& p = *peers_[i];
             const Drain d = p.rx.drain_fd(p.fd);
+            bool aead_bad = false;
             // Deliver what completed BEFORE judging the peer: a validator that
             // voted and then hung up still counts toward the quorum.
             while (auto f = p.rx.next()) {
+                if (p.sealer) {
+                    auto opened = p.sealer->open(f->msg_type, f->payload);
+                    if (!opened) {
+                        aead_bad = true;
+                        break;
+                    }
+                    f->payload = std::move(*opened.value);
+                }
+                const auto rh = raw_seat_sinks_.find(f->msg_type);
+                if (rh != raw_seat_sinks_.end() && p.seat != kNoSeat) {
+                    rh->second(p.seat, f->payload);
+                    continue;
+                }
                 const std::uint8_t type = lux::zap::strip_flags(f->msg_type);
                 if (type != lux::consensus::zap::kVoteMsgType) {
                     // Some other kind of message the chain carries. Dispatch it
@@ -222,7 +249,7 @@ public:
                 // a structurally-invalid payload is silently dropped: a peer cannot
                 // inject a malformed vote (decode_vote enforces exact field widths).
             }
-            if (dead(d, p)) { drop(i); continue; }
+            if (aead_bad || dead(d, p)) { drop(i); continue; }
             ++i;
         }
         return delivered;
@@ -230,12 +257,25 @@ public:
 
 private:
     struct Peer {
-        Peer(int f, std::uint32_t s) : fd(f), seat(s), rx(kMaxMeshFrame) {}
+        Peer(int f, std::uint32_t s, std::unique_ptr<wire_v2::Sealer> seal)
+            : fd(f),
+              seat(s),
+              rx(seal ? wire_v2::kSealedLinkMax : kMaxMeshFrame),
+              sealer(std::move(seal)) {}
         int fd;
         std::uint32_t seat;
         std::mutex wmu;  // serializes write_frame_locked on this fd (uncontended here)
-        FrameReader rx;  // this peer's reassembly buffer, capped at one vote frame
+        FrameReader rx;  // this peer's reassembly buffer, capped at kMaxMeshFrame (+tag if sealed)
+        std::unique_ptr<wire_v2::Sealer> sealer;
     };
+
+    static bool write_peer(Peer& p, std::uint8_t type, const std::vector<std::uint8_t>& payload) {
+        if (p.sealer) {
+            std::lock_guard<std::mutex> lock(p.wmu);
+            return p.sealer->write_sealed_fd(p.fd, type, payload) == wire_v2::Error::Ok;
+        }
+        return lux::zap::write_frame_locked(p.fd, p.wmu, type, payload.data(), payload.size());
+    }
 
     // THE eviction rule: the stream ended, or it broke the framing contract.
     static bool dead(Drain d, const Peer& p) noexcept {
@@ -249,8 +289,9 @@ private:
     }
 
     VoteSink sink_;
-    std::map<std::uint8_t, Sink> sinks_;        // msg type → handler, for everything else
-    std::map<std::uint8_t, SeatSink> seat_sinks_;  // msg type → handler told the sender
+    std::map<std::uint8_t, Sink> sinks_;            // msg type → handler, for everything else
+    std::map<std::uint8_t, SeatSink> seat_sinks_;   // msg type → handler told the sender
+    std::map<std::uint8_t, SeatSink> raw_seat_sinks_;  // exact raw msg_type (flags preserved) → handler
     std::vector<std::unique_ptr<Peer>> peers_;  // unique_ptr: Peer holds a non-movable mutex
     std::size_t evicted_ = 0;
 };

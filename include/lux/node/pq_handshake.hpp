@@ -57,6 +57,7 @@ namespace lux::node::pq {
 inline constexpr std::uint8_t kKEMSchemeMLKEM768 = 0x01;
 inline constexpr std::uint8_t kProfileStrictPQ    = 0x01;
 inline constexpr std::uint8_t kProtocolVersionV1  = 0x01;
+inline constexpr std::uint8_t kProtocolVersionV2  = 0x02;
 
 // FIPS 204 (ML-DSA-65) and FIPS 203 (ML-KEM-768) fixed wire sizes.
 inline constexpr std::size_t kMLDSA65PublicKeySize     = 1952;
@@ -71,8 +72,11 @@ inline constexpr std::size_t kMLKEM768SharedSecretSize = 32;
 // argument: without it a responder's signature is a well-formed initiator's
 // signature over the same bytes. The version is in there for the same reason,
 // one protocol version ahead.
-inline constexpr std::string_view kContextInitiator = "NODE_PQ_HANDSHAKE_V1/initiator";
-inline constexpr std::string_view kContextResponder = "NODE_PQ_HANDSHAKE_V1/responder";
+inline constexpr std::string_view kContextInitiator   = "NODE_PQ_HANDSHAKE_V1/initiator";
+inline constexpr std::string_view kContextResponder   = "NODE_PQ_HANDSHAKE_V1/responder";
+inline constexpr std::string_view kContextV2Initiator = "NODE_PQ_HANDSHAKE_V2/initiator";
+inline constexpr std::string_view kContextV2Responder = "NODE_PQ_HANDSHAKE_V2/responder";
+inline constexpr std::string_view kContextV2Finish    = "NODE_PQ_HANDSHAKE_V2/finish";
 
 // This validator's post-quantum identity: an ML-DSA-65 keypair, persisted
 // (mode 0600) exactly like `staking::Identity`'s BLS key — regenerating it
@@ -197,7 +201,27 @@ struct Outcome {
     // vector, because the key schedule's only unpublished input is this. It is
     // session material and belongs nowhere but a test and the link itself.
     std::array<std::uint8_t, 32>  shared_secret{};
+    std::uint8_t                  negotiated_version = kProtocolVersionV1;
 };
+
+// Explicit LP-10602 v1/v2 handshake options supporting ChainID domain binding,
+// TLS channel binding (v2), and opt-in legacy v1 negotiation.
+struct HandshakeOptions {
+    std::array<std::uint8_t, 32> chain_id{};
+    std::uint8_t                 version         = kProtocolVersionV2;
+    bool                         allow_legacy_v1 = false;
+    std::vector<std::uint8_t>    channel;
+};
+
+Outcome run_initiator_with(const Identity& id,
+                           const std::function<void(std::span<const std::uint8_t>)>& write_frame,
+                           const std::function<std::vector<std::uint8_t>()>& read_frame,
+                           const HandshakeOptions& opts);
+
+Outcome run_responder_with(const Identity& id,
+                           const std::function<void(std::span<const std::uint8_t>)>& write_frame,
+                           const std::function<std::vector<std::uint8_t>()>& read_frame,
+                           const HandshakeOptions& opts);
 
 // Runs the FULL initiator side over an already-open, already-TLS-upgraded
 // byte stream: builds and signs INIT, writes it framed, reads and verifies
